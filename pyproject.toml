@@ -20,7 +20,7 @@ classifiers = [
 ]
 dependencies = [
   "certifi==2026.10.23",
-  "httpx[http2]==0.28.1",
+  "httpx[http2]==0.29.0",
   "Pillow==13.0.0",
   "truststore==0.10.5",
 ]
