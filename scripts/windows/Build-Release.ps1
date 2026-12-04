@@ -41,7 +41,7 @@ try {
         $source = Join-Path $pythonRoot $directory
         if (Test-Path -LiteralPath $source) { Copy-Item -LiteralPath $source -Destination (Join-Path $runtime $directory) -Recurse }
     }
-    foreach ($relative in @('Lib\test','Lib\idlelib\idle_test','Lib\site-packages','Lib\tkinter','Lib\turtledemo','Lib\venv')) {
+    foreach ($relative in @('Lib\test','Lib\idlelib\idle_test','Lib\site-packages','Lib\tkinter','Lib\turtledemo','Lib\venv','Lib\ensurepip')) {
         $candidate = Join-Path $runtime $relative
         if (Test-Path -LiteralPath $candidate) { Remove-Item -LiteralPath $candidate -Recurse -Force }
     }

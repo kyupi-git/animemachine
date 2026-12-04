@@ -40,6 +40,7 @@ jobs:
           python scripts/check_compose.py
       - run: docker build --build-arg "ANM_VERSION=$(cat VERSION)" -f packaging/docker/Dockerfile -t animemachine:test .
       - run: docker run --rm -e ANM_CONFIG_PATH=/opt/animemachine/src/animemachine/resources/config.example.json animemachine:test validate-config
+      - run: docker run --rm --entrypoint python animemachine:test -c "import importlib.util; assert importlib.util.find_spec('ensurepip') is None"
       - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: animemachine:test
@@ -70,6 +71,7 @@ jobs:
           foreach ($name in @('AnimeMachine.cmd', 'AnimeMachine.ps1', 'tools/maintenance/clean_runtime.py')) {
             if (-not (Test-Path -LiteralPath (Join-Path $expanded "AnimeMachine-$version/$name") -PathType Leaf)) { throw "Missing launcher: $name" }
           }
+          if (Test-Path -LiteralPath (Join-Path $expanded "AnimeMachine-$version/runtime/Lib/ensurepip")) { throw 'Unexpected pip bootstrap in the portable runtime' }
           & (Join-Path $expanded "AnimeMachine-$version/AnimeMachine.ps1") -CheckOnly
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
   unix-release:

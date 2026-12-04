@@ -24,6 +24,7 @@ COPY packaging/docker/entrypoint.py /opt/animemachine/docker-entrypoint.py
 RUN python -m pip install --no-cache-dir --disable-pip-version-check . \
     && find /usr/local/lib -path '*/animemachine-*.dist-info/direct_url.json' -delete \
     && python -m pip uninstall --yes pip setuptools msgpack \
+    && python -c 'import ensurepip, pathlib, shutil; shutil.rmtree(pathlib.Path(ensurepip.__file__).parent)' \
     && mkdir -p /Config /Data/state /Imports /Library /Torrents /External /Media /CollectorState \
     && chown -R anm:anm /Config /Data /Imports /Library /Torrents /External /Media /CollectorState /opt/animemachine
 
