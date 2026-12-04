@@ -31,7 +31,7 @@ Open **Settings → Connections** and check Ani-RSS and qBittorrent.
 ![Ani-RSS: automatically configured connection and media folder](../../images/connect-ani-rss.en.png)
 
 - **Default NAS stack:** wait for automatic setup; keys are filled automatically.
-- **Desktop or existing services:** enter each service address and credentials, test the connection, then save.
+- **Desktop or existing services:** enter each service address and its API key, select **Test connection**, then select **Save**. In Docker, use an address the AnimeMachine container can reach, such as a service name on the same network or the device’s LAN address.
 - **Existing media only:** [add your collection](collections.md); connect download services when needed.
 
 Fields marked **Deployment** come from startup settings and show their effective values. Keep them as supplied in the default stack. To connect your own services, set their addresses in the corresponding deployment template.

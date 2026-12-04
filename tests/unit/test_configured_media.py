@@ -109,13 +109,13 @@ class ConfiguredMediaTests(unittest.TestCase):
         self.config['deployment']['libraryUncRoot'] = str(self.media)
         sources = external.configured_sources(self.config)
         external.reconcile_sources(self.database,self.config)
-        original_files = external._media_files
-        def change_root(root):
+        original_files = external._media_records
+        def change_root(root, *args, **kwargs):
             changed = json.loads(json.dumps(self.config))
             changed['deployment']['libraryUncRoot'] = str(self.root/'replacement')
             external.reconcile_sources(self.database,changed)
-            yield from original_files(root)
-        with mock.patch.object(external,'_media_files',side_effect=change_root):
+            yield from original_files(root, *args, **kwargs)
+        with mock.patch.object(external,'_media_records',side_effect=change_root):
             result = external.scan(self.database,sources,force=True,config=self.config)
         self.assertGreater(result['deferred'],0)
         with contextlib.closing(sqlite3.connect(self.database)) as db:

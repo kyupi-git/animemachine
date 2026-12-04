@@ -32,6 +32,33 @@ _SERVICE_LABELS = {
 }
 
 
+def health_summary(payload: dict[str, Any], *, now: float, offline: bool = False) -> dict[str, Any]:
+    """Summarize usable capabilities, rather than individual mirror failures."""
+    sampled, affected, unavailable, uncertain = 0, 0, 0, 0
+    for services in ({'bangumi_api', 'bangumi_subject_cache'}, {'bangumi_image'}):
+        endpoints = [item for item in payload.get('items', []) if item.get('service') in services]
+        states = []
+        for item in endpoints:
+            routes = [item, *(item.get('routeHealth') or {}).values()]
+            recent = [route for route in routes if int(route.get('samples') or 0) > 0
+                      and 0 <= now - float(route.get('lastUpdated') or 0) <= 1800]
+            sampled += bool(recent)
+            healthy = any(float(route.get('recentSuccessRate') or 0) >= .5
+                          and float(route.get('cooldownUntil') or 0) <= now for route in recent)
+            failed = any(int(route.get('samples') or 0) >= 3
+                         and float(route.get('recentSuccessRate') or 0) <= .2 for route in recent)
+            states.append('ready' if healthy else 'failed' if failed else 'unknown')
+        if states and 'ready' not in states:
+            affected += 'failed' in states
+            unavailable += all(state == 'failed' for state in states)
+            uncertain += not all(state == 'failed' for state in states)
+    warning = offline or bool(unavailable)
+    return {'id': 'network', 'status': 'warning' if warning else 'info' if not sampled or affected or uncertain else 'normal',
+            'detail': 'unavailable' if warning else 'checking_routes' if affected else 'ready' if sampled and not uncertain else 'unknown',
+            'info': {'route': str((payload.get('route') or {}).get('mode') or 'direct'),
+                     'sampled': sampled, 'degraded': affected}}
+
+
 def _unique(values: list[str]) -> list[str]:
     return list(dict.fromkeys(value.strip().rstrip("/") for value in values if str(value).strip()))
 

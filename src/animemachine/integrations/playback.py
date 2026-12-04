@@ -7,6 +7,7 @@ import contextlib
 import dataclasses
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -20,21 +21,15 @@ from typing import Any, Iterable
 
 from . import ani_rss
 from . import viewing
-from ..catalog.episodes import playback_episode
+from ..catalog.episodes import playback_episode, parse_episode, normalize_sequence, _episode_start_number
 from ..storage import AVAILABLE, status_for_path
 from ..storage import path_policy
-from ..storage.sleep import require_awake, sleeping_path
+from ..storage.sleep import require_awake, sleeping_path, continuing_playback
 from ..library import media as library_media, editions
 
 VIDEO_SUFFIXES = library_media.VIDEO_SUFFIXES
 SUBTITLE_SUFFIXES = {".ass", ".ssa", ".srt", ".vtt", ".sup", ".sub"}
 BONUS = library_media.BONUS
-EPISODE_PATTERNS = (
-    re.compile(r"(?i)\bS(?P<season>\d{1,2})[ ._-]*E(?P<episode>\d{1,4})(?:[ ._-]*E(?P<episode2>\d{1,4}))?\b"),
-    re.compile(r"(?i)(?:^|[\[\s._-])(?:EP?|Episode)[ ._-]*(?P<episode>\d{1,4})(?:v\d+)?(?:[\]\s._-]|$)"),
-    re.compile(r"(?:第\s*)?(?P<episode>\d{1,4}(?:\.\d+)?)\s*(?:話|话|集)"),
-    re.compile(r"(?:^|[\[\s._-])(?P<episode>\d{1,3}(?:\.\d+)?)(?:v\d+)?(?:[\]\s._-]|$)"),
-)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -183,6 +178,7 @@ class MediaTokenRegistry:
                 "locators": dict(zip(tokens, locators)),
                 "viewing": dict(zip(tokens, bindings or [None] * len(tokens))),
                 "events": {}, "native": set(), "nativeOrder": {}, "nativeInstances": {},
+                "transfers": {}, "reads": {}, "currentLocal": None,
             }
             self._tokens.update((token, session_id) for token in tokens)
         return tokens
@@ -256,6 +252,57 @@ class MediaTokenRegistry:
             session["expires"] = min(now + session["idle"], session["hardExpires"])
             return session["locators"].get(token)
 
+    @contextlib.contextmanager
+    def open_local(self, token: str, config: dict[str, Any], *, head_only: bool = False):
+        locator = self.resolve(token)
+        if locator is None or locator.local_path is None:
+            raise path_policy.PathAuthorizationError('media token expired')
+        with self._lock:
+            session = self._sessions.get(self._tokens.get(token, ''))
+            prior = session['transfers'].get(token) if session else None
+            # Only real GET bytes establish continuation. HEAD or merely opening
+            # a playlist cannot keep the disk awake or unlock another episode.
+            # A player can buffer several minutes and later request another
+            # range of this same episode. Use queue identity/session lifetime,
+            # not an assumed buffering interval, to recognize continuation.
+            continuing = bool(prior and session['currentLocal'] == token)
+        scope = (continuing_playback(locator.local_path, configured_media_roots(config))
+                 if continuing else contextlib.nullcontext())
+        with scope, open_authorized_media(locator.local_path, config,
+                                          subtitle_anime_id=locator.subtitle_anime_id) as opened:
+            if continuing and (not path_policy._same_file(prior['stat'], opened[2])
+                               or prior['stat'].st_size != opened[2].st_size
+                               or prior['stat'].st_mtime_ns != opened[2].st_mtime_ns):
+                raise path_policy.PathAuthorizationError('media changed during playback')
+            with self._lock:
+                session = self._sessions.get(self._tokens.get(token, ''))
+                if session and not head_only:
+                    session['reads'][token] = session['reads'].get(token, 0) + 1
+            try:
+                yield opened
+            finally:
+                with self._lock:
+                    session = self._sessions.get(self._tokens.get(token, ''))
+                    if session and not head_only:
+                        session['reads'][token] = max(0, session['reads'].get(token, 0) - 1)
+
+    def transferred(self, token: str, info: os.stat_result) -> None:
+        with self._lock:
+            session = self._sessions.get(self._tokens.get(token, ''))
+            if session:
+                session['transfers'][token] = {'stat': info}
+                session['currentLocal'] = token
+                session['expires'] = min(time.time() + session['idle'], session['hardExpires'])
+
+    def sleep_pending(self, config: dict[str, Any]) -> bool:
+        self.prune()
+        with self._lock:
+            return any(readers > 0
+                       and session['locators'][token].local_path is not None
+                       and sleeping_path(session['locators'][token].local_path, config)
+                       for session in self._sessions.values()
+                       for token, readers in session['reads'].items())
+
     def prune(self) -> None:
         now = time.time()
         with self._lock:
@@ -307,20 +354,7 @@ class PlaylistTokenRegistry:
 def _episode(path: Path, fallback: float | None = None, expected_count: int | None = None) -> float | None:
     if fallback is not None:
         return fallback
-    name = path.stem
-    for index, pattern in enumerate(EPISODE_PATTERNS):
-        match = pattern.search(name)
-        if match:
-            value = float(match.group("episode"))
-            # A bare number surrounded by separators is weak evidence: it is
-            # frequently part of an episode title (for example
-            # "44 - CLOUDY BEACH").  Explicit Ep/SxxE/話 patterns remain
-            # authoritative; a bare value far outside the work's known run is
-            # left unlabeled instead of inventing an episode number.
-            if index == len(EPISODE_PATTERNS) - 1 and expected_count and value > expected_count + 3:
-                continue
-            return value
-    return fallback
+    return parse_episode(path.name, expected_count)[1]
 
 
 def _episode_label(value: float) -> str:
@@ -450,7 +484,7 @@ def _existing_rows(db: sqlite3.Connection, anime_id: int, expected_count: int | 
                 "WHERE w.anime_id=? AND w.library_state IN ('existing','downloading','queued') "
                 + _override_exclusion(db,'f.absolute_path') + " ORDER BY f.absolute_path", (anime_id,)):
             path = Path(filename)
-            yield path, int(size), playback_episode(db, anime_id, _episode(path, expected_count=expected_count), expected_count), "preexisting", str(kind)
+            yield path, int(size), _episode(path, expected_count=expected_count), "preexisting-raw", str(kind)
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_asset'").fetchone():
         for row in db.execute("""SELECT a.final_path,a.bytes,a.source_file_index,a.source_info_hash,
                                   f.file_kind
@@ -458,17 +492,20 @@ def _existing_rows(db: sqlite3.Connection, anime_id: int, expected_count: int | 
             LEFT JOIN runtime_torrent_file f ON f.info_hash=a.source_info_hash AND f.file_index=a.source_file_index
             WHERE w.anime_id=?""" + _override_exclusion(db,'a.final_path') + " ORDER BY a.final_path", (anime_id,)):
             path = Path(str(row[0]))
-            yield path, int(row[1] or 0), playback_episode(db, anime_id, _episode(path, expected_count=expected_count), expected_count), "managed", str(row[4] or "") or None
+            yield path, int(row[1] or 0), _episode(path, expected_count=expected_count), "managed-raw", str(row[4] or "") or None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='external_media_file'").fetchone():
         has_overrides = db.execute("SELECT 1 FROM sqlite_master WHERE name='external_media_override'").fetchone()
         manual = ("EXISTS(SELECT 1 FROM external_media_override o WHERE o.source_id=f.source_id "
                   "AND o.absolute_path=f.absolute_path AND o.size=f.size AND o.mtime_ns=f.mtime_ns)") if has_overrides else '0'
-        for row in db.execute(f"""SELECT f.absolute_path,f.size,f.episode_number,s.kind,{manual} FROM external_media_file f
+        for row in db.execute(f"""SELECT f.absolute_path,f.size,f.episode_number,s.kind,{manual},f.evidence_json FROM external_media_file f
                                   JOIN external_library_source s USING(source_id)
                                   WHERE anime_id=? AND match_state='verified' ORDER BY absolute_path""", (anime_id,)):
             path = Path(str(row[0]))
             episode = float(row[2]) if row[2] is not None else None
-            if not row[4]:
+            evidence=json.loads(row[5] or '{}')
+            if evidence.get('numbering')=='unresolved' and not row[4]:
+                episode=None
+            elif not row[4] and evidence.get('numbering') not in {'local','absolute'}:
                 episode = playback_episode(db, anime_id, _episode(path, episode, expected_count), expected_count)
             yield path, int(row[1] or 0), episode, 'preexisting' if row[3] == 'local' else "external", "main_video"
 
@@ -501,7 +538,32 @@ def _scan_preexisting(db: sqlite3.Connection, anime_id: int, config: dict[str, A
                 size = path.stat().st_size
             except OSError:
                 continue
-            yield path, size, playback_episode(db, anime_id, _episode(path, expected_count=expected_count), expected_count), "preexisting", "main_video"
+            yield path, size, _episode(path, expected_count=expected_count), "preexisting-raw", "main_video"
+
+
+def _normalize_native_rows(db: sqlite3.Connection,anime_id: int,rows: list,expected_count: int | None) -> list:
+    native=[row for row in rows if row[3].endswith('-raw')]
+    if not native:
+        return rows
+    cursor=db.execute('SELECT * FROM anime_work WHERE id=?',(anime_id,))
+    work=dict(zip((field[0] for field in cursor.description),cursor.fetchone()))
+    start=_episode_start_number(db,anime_id,expected_count or 0,work.get('episode_start_number')) if expected_count else None
+    versions=editions.classify([row[0] for row in native])
+    groups: dict[str,list[float]]={}
+    for row in native:
+        episode=_episode(row[0],expected_count=None if start and start>1 else expected_count)
+        if episode is not None:
+            groups.setdefault(versions[row[0]][0],[]).append(episode)
+    mappings={key:normalize_sequence(values,expected_count or 0,start) for key,values in groups.items()}
+    normalized=[]
+    for path,size,episode,origin,kind in rows:
+        if origin.endswith('-raw'):
+            episode=_episode(path,expected_count=None if start and start>1 else expected_count)
+            mapping,scheme=mappings.get(versions[path][0],({},'local'))
+            episode=None if scheme=='unresolved' or episode is None else mapping.get(episode,episode)
+            origin=origin.removesuffix('-raw')
+        normalized.append((path,size,episode,origin,kind))
+    return normalized
 
 
 def latest_cached_episodes(db_path: Path, anime_ids: list[int], config: dict[str, Any], *,
@@ -522,30 +584,45 @@ def latest_cached_episodes(db_path: Path, anime_ids: list[int], config: dict[str
                 if not chunk:
                     continue
                 marks = ','.join('?' for _ in chunk)
-            rows = []
+            rows: list[Any] = []
             known_main_paths: set[str] = set()
             if {'runtime_asset', 'runtime_work'} <= tables:
-                rows.extend(db.execute(f"""SELECT w.anime_id,a.final_path,NULL,k.episode_count
+                rows.extend(db.execute(f"""SELECT w.anime_id,a.final_path,NULL,k.episode_count,'managed-raw','{{}}',0
                     FROM runtime_asset a JOIN runtime_work w ON w.target_unc=a.owner_path
                     JOIN anime_work k ON k.id=w.anime_id WHERE w.anime_id IN ({marks})""" + _override_exclusion(db,'a.final_path'), chunk))
             if 'external_media_file' in tables:
-                rows.extend(db.execute(f"""SELECT m.anime_id,m.absolute_path,m.episode_number,k.episode_count
+                manual=("EXISTS(SELECT 1 FROM external_media_override o WHERE o.source_id=m.source_id AND o.absolute_path=m.absolute_path AND o.size=m.size AND o.mtime_ns=m.mtime_ns)"
+                        if 'external_media_override' in tables else '0')
+                rows.extend(db.execute(f"""SELECT m.anime_id,m.absolute_path,m.episode_number,k.episode_count,'external',m.evidence_json,{manual}
                     FROM external_media_file m JOIN anime_work k ON k.id=m.anime_id
                     WHERE m.match_state='verified' AND m.anime_id IN ({marks})""", chunk))
             if {'runtime_local_file', 'runtime_work'} <= tables:
-                local_rows = list(db.execute(f"""SELECT w.anime_id,f.absolute_path,NULL,k.episode_count
+                local_rows = list(db.execute(f"""SELECT w.anime_id,f.absolute_path,NULL,k.episode_count,'preexisting-raw','{{}}',0
                     FROM runtime_local_file f JOIN runtime_work w ON w.target_unc=f.owner_path
                     JOIN anime_work k ON k.id=w.anime_id WHERE f.file_kind='main_video'
                     AND w.anime_id IN ({marks})""" + _override_exclusion(db,'f.absolute_path'), chunk))
                 rows.extend(local_rows)
                 known_main_paths.update(str(row[1]) for row in local_rows)
-            for anime_id, filename, hint, expected in rows:
+            native_rows: dict[int,list]={}
+            counts: dict[int,int | None]={}
+            for anime_id, filename, hint, expected,origin,evidence_json,manual_override in rows:
                 path = Path(filename)
                 if not _configured_path(path, config) or sleeping_path(path, config) or not _is_main_video(path, 'main_video' if str(filename) in known_main_paths else None):
                     continue
-                episode = playback_episode(db, anime_id, _episode(path, hint, expected), expected)
+                if origin.endswith('-raw'):
+                    native_rows.setdefault(anime_id,[]).append((path,0,hint,origin,'main_video'))
+                    counts[anime_id]=expected
+                    continue
+                evidence=json.loads(evidence_json or '{}')
+                if not manual_override and evidence.get('numbering')=='unresolved':
+                    continue
+                episode=hint if manual_override or evidence.get('numbering') in {'local','absolute'} else playback_episode(db, anime_id, _episode(path, hint, expected), expected)
                 if episode is not None:
                     latest[anime_id] = max(latest.get(anime_id, episode), episode)
+            for anime_id,members in native_rows.items():
+                for _,_,episode,_,_ in _normalize_native_rows(db,anime_id,members,counts[anime_id]):
+                    if episode is not None:
+                        latest[anime_id]=max(latest.get(anime_id,episode),episode)
             if remote_available and {'ani_rss_media', 'ani_rss_subscription'} <= tables:
                 for anime_id, episode, name in db.execute(f"""SELECT m.anime_id,m.episode,m.name
                     FROM ani_rss_media m JOIN ani_rss_subscription s ON s.remote_id=m.remote_id
@@ -553,7 +630,8 @@ def latest_cached_episodes(db_path: Path, anime_ids: list[int], config: dict[str
                     AND m.anime_id IN ({marks})""", chunk):
                     if _is_main_video(Path(name)):
                         episode = playback_episode(db, anime_id, episode)
-                        latest[anime_id] = max(latest.get(anime_id, episode), episode)
+                        if episode is not None:
+                            latest[anime_id] = max(latest.get(anime_id, episode), episode)
     return latest
 
 
@@ -597,13 +675,13 @@ def collect_items(db_path: Path, anime_id: int, config: dict[str, Any], *, sourc
         remote_items = ani_rss.playback_items(db_path, anime_id, config, remote_id)
         with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
             remote_items = [dataclasses.replace(item, episode=playback_episode(db, anime_id, item.episode)) for item in remote_items]
-        items = [PlaybackItem(
+        remote_queue = [PlaybackItem(
             MediaLocator.remote(item.filename, item.name, item.extension, item.size, remote_id),
             (f"{_episode_label(item.episode)} · " if item.episode is not None else "") + item.title,
             item.episode, item.size, "ani-rss", bgm_id,
         ) for item in remote_items]
-        items.sort(key=lambda item: (item.episode is None, item.episode or 0, _natural(item.name)))
-        return items
+        remote_queue.sort(key=lambda item: (item.episode is None, item.episode or 0, _natural(item.name)))
+        return remote_queue
 
     edition = source.split(':', 1)[1] if source.startswith('edition:') else ''
     if source.startswith('edition:') and not re.fullmatch(r'[0-9a-f]{24}', edition):
@@ -624,6 +702,7 @@ def collect_items(db_path: Path, anime_id: int, config: dict[str, Any], *, sourc
         if not cached_only:
             known = {_path_key(row[0]) for row in rows}
             rows.extend(_scan_preexisting(db, anime_id, config, known, expected_count))
+        rows = _normalize_native_rows(db,anime_id,rows,expected_count)
     items: list[PlaybackItem] = []
     seen: set[tuple[str, int]] = set()
     edition_map = editions.classify([row[0] for row in rows if _is_main_video(row[0], row[4])]) if edition else {}
@@ -727,6 +806,34 @@ def inventory_snapshot(db_path: Path, anime_id: int, config: dict[str, Any], sou
     return _default_main_queue(candidates), versions
 
 
+def episode_page(items: list[PlaybackItem], *, segment: str='', episode: float | None=None,
+                 resume: float | None=None) -> dict[str,Any]:
+    """Present long-running works in 100-episode ranges using only the index."""
+    if episode is not None and (not math.isfinite(episode) or not 0<=episode<=100000):
+        raise ValueError('invalid_episode')
+    indexed=list(enumerate(items,1))
+    long_form=len(items)>=100 or any(item.episode is not None and item.episode>=100 for item in items)
+    groups: dict[str,list[tuple[int,PlaybackItem]]]={}
+    for index,item in indexed:
+        key=str(max(0,int((item.episode-1)//100))*100+1) if long_form and item.episode is not None else 'unknown' if long_form else 'all'
+        groups.setdefault(key,[]).append((index,item))
+    keys=sorted(groups,key=lambda value:(not value.isdigit(),int(value) if value.isdigit() else 0))
+    desired=episode if episode is not None else resume
+    selected=next((index for index,item in indexed if desired is not None and item.episode is not None and item.episode>=desired),None)
+    if episode is not None or not segment:
+        segment=next((key for key in keys if any(index==selected for index,_ in groups[key])),
+                     next((key for key in reversed(keys) if key.isdigit()),keys[0] if keys else ''))
+    if segment and segment not in groups:
+        raise ValueError('invalid_playback_segment')
+    rows=groups.get(segment,[])
+    if not any(index==selected for index,_ in rows):
+        selected=rows[0][0] if rows else None
+    return {'longForm':long_form,'selectedSegment':segment,'selectedIndex':selected,
+            'segments':[{'key':key,'first':int(key) if key.isdigit() else None,
+                         'last':int(key)+99 if key.isdigit() else None,'count':len(groups[key])} for key in keys] if long_form else [],
+            'items':[{'index':index,'title':item.title,'episode':item.episode,'bytes':item.bytes,'origin':item.origin} for index,item in rows]}
+
+
 def _mapped_path(path: Path, mappings: list[dict[str, Any]]) -> str | None:
     for mapping in mappings:
         server = Path(str(mapping.get("serverPathPrefix") or ""))
@@ -741,35 +848,44 @@ def _mapped_path(path: Path, mappings: list[dict[str, Any]]) -> str | None:
 
 
 def _subtitle_for(item: PlaybackItem, anime_id: int,
-                  directory_cache: dict[str, list[Path]] | None = None) -> Path | None:
+                  directory_cache: dict[str, list[Path]] | None = None, *,
+                  config: dict[str, Any] | None = None) -> Path | None:
     if item.locator.source_type != "local":
         return None
     path = item.path
-    require_awake(path)
+    require_awake(path, config)
     cache = directory_cache if directory_cache is not None else {}
-    nearby = [path.with_suffix(suffix) for suffix in sorted(SUBTITLE_SUFFIXES)]
 
-    def sidecars(directory: Path) -> list[Path]:
+    def sidecars(directory: Path, *, state: bool = False) -> list[Path]:
         key = os.path.normcase(os.path.abspath(str(directory)))
         if key not in cache:
             try:
-                cache[key] = sorted(
-                    (candidate for candidate in directory.iterdir()
-                     if candidate.is_file() and candidate.suffix.casefold() in SUBTITLE_SUFFIXES),
-                    key=lambda candidate: candidate.name.casefold(),
-                )
-            except OSError:
+                require_awake(directory, config)
+                if config is not None:
+                    if state:
+                        state_root = Path(os.getenv("ANM_STATE_DIR", "/Data/state"))
+                        path_policy.authorize_existing(directory, [state_root], config=config)
+                    else:
+                        authorize_media_path(directory, config)
+                with os.scandir(directory) as entries:
+                    cache[key] = [Path(entry.path) for entry in entries
+                                  if Path(entry.name).suffix.casefold() in SUBTITLE_SUFFIXES
+                                  and entry.is_file(follow_symlinks=False)]
+            except (OSError, path_policy.PathAuthorizationError):
                 cache[key] = []
         prefix = path.stem.casefold() + "."
-        return [candidate for candidate in cache[key]
-                if candidate.stem.casefold() == path.stem.casefold()
-                or candidate.name.casefold().startswith(prefix)]
+        matches = [candidate for candidate in cache[key]
+                   if candidate.stem.casefold() == path.stem.casefold()
+                   or candidate.name.casefold().startswith(prefix)]
+        return sorted(matches, key=lambda candidate: (candidate.stem.casefold() != path.stem.casefold(),
+                                                      candidate.suffix.casefold(), candidate.name.casefold()))
 
-    nearby.extend(sidecars(path.parent))
+    nearby = sidecars(path.parent)
+    if nearby:
+        return nearby[0]
     state_root = Path(os.getenv("ANM_STATE_DIR", "/Data/state")) / "subtitles" / "external" / str(anime_id)
-    if state_root.is_dir():
-        nearby.extend(sidecars(state_root))
-    return next((candidate for candidate in nearby if candidate.is_file()), None)
+    cached = sidecars(state_root, state=True)
+    return cached[0] if cached else None
 
 
 def token_policy(config: dict[str, Any]) -> tuple[int, int]:
@@ -819,12 +935,19 @@ def playlist_payload(db_path: Path, anime_id: int, config: dict[str, Any], regis
                      items: list[PlaybackItem] | None = None, anime_ids: list[int] | None = None,
                      viewing_store: viewing.Store | None = None, user_id: int = 0,
                      enhanced: bool = False) -> tuple[bytes, list[PlaybackItem]]:
-    queue = list(items) if items is not None else collect_items(db_path, anime_id, config, source=source)
+    queue = list(items) if items is not None else collect_items(db_path, anime_id, config, source=source,cached_only=True)
     if not queue:
+        if items is None and not source.startswith('ani-rss:'):
+            require_awake(config.get('deployment', {}).get('libraryUncRoot', ''), config)
         raise ValueError("no playable media")
     if start < 1 or start > len(queue):
         raise ValueError("start is outside the playable media range")
-    if start > 1:
+    long_form=items is None and (len(queue)>=100 or any(item.episode is not None and item.episode>=100 for item in queue))
+    if long_form:
+        queue=queue[start-1:start-1+100]
+        if anime_ids is not None:
+            anime_ids=anime_ids[start-1:start-1+100]
+    elif start > 1:
         queue = queue[start - 1:] + queue[:start - 1]
         if anime_ids is not None:
             anime_ids = anime_ids[start - 1:] + anime_ids[:start - 1]
@@ -837,10 +960,20 @@ def playlist_payload(db_path: Path, anime_id: int, config: dict[str, Any], regis
     lines = ["#EXTM3U", "#PLAYLIST:AnimeMachine"]
     subtitle_directories: dict[str, list[Path]] = {}
     subtitles = []
+    deferred = len(queue) > 100 and not mappings
+    checked_owners: set[int] = set()
     for index, item in enumerate(queue):
         if item.locator.source_type == "local":
-            authorize_media_path(item.path, config)
-        subtitles.append(_subtitle_for(item, owners[index], subtitle_directories))
+            if sleeping_path(item.path, config):
+                raise path_policy.PathAuthorizationError("local_library_sleeping")
+            if not _configured_path(item.path, config):
+                raise path_policy.PathAuthorizationError("path is outside configured media roots")
+            # Large mixed queues retain the whole selected range. Actual GETs
+            # always re-authorize/open the file; handoff checks each work's entry.
+            if not deferred or owners[index] not in checked_owners:
+                authorize_media_path(item.path, config)
+                checked_owners.add(owners[index])
+        subtitles.append(_subtitle_for(item, owners[index], subtitle_directories, config=config))
     mapped = [(_mapped_path(item.path, mappings) if item.locator.source_type == "local" else None) for item in queue]
     mapped_subtitles = [_mapped_path(path, mappings) if path else None for path in subtitles]
     token_locators: list[MediaLocator] = []
@@ -861,7 +994,7 @@ def playlist_payload(db_path: Path, anime_id: int, config: dict[str, Any], regis
     for index, path in enumerate(subtitles):
         if path and not mapped_subtitles[index]:
             token_locators.append(dataclasses.replace(
-                MediaLocator.local(path, path.stat().st_size), subtitle_anime_id=owners[index]))
+                MediaLocator.local(path), subtitle_anime_id=owners[index]))
             bindings.append(None)
             subtitle_token_indexes.append(index)
     issued = iter(registry.issue_many(token_locators, idle, maximum, bindings)) if token_locators else iter(())
@@ -870,11 +1003,14 @@ def playlist_payload(db_path: Path, anime_id: int, config: dict[str, Any], regis
     for index, item in enumerate(queue):
         location = mapped[index] or media_url(public_base_url, media_tokens[index], item.locator)
         if enhanced and not mapped[index]:
-            location += "?anm=1"
+            # A video suffix can bypass PotPlayer's optional parser. This alias
+            # invokes it while still serving real media bytes when it is absent.
+            location = media_url(public_base_url, media_tokens[index],
+                                 dataclasses.replace(item.locator, name='episode.anm')) + '?anm=1'
         subtitle = subtitles[index]
         subtitle_location = mapped_subtitles[index]
         if subtitle and not subtitle_location:
-            subtitle_locator = MediaLocator.local(subtitle, subtitle.stat().st_size)
+            subtitle_locator = MediaLocator.local(subtitle)
             subtitle_location = media_url(public_base_url, subtitle_tokens[index], subtitle_locator)
         if subtitle_location:
             lines.append(f"#EXTVLCOPT:input-slave={subtitle_location}")
@@ -892,6 +1028,8 @@ def episode_media(db_path: Path, anime_id: int, config: dict[str, Any], registry
     elif index is not None and 1 <= index <= len(items):
         selected = items[index - 1]
     if selected is None:
+        if not items and not source.startswith('ani-rss:'):
+            require_awake(config.get('deployment', {}).get('libraryUncRoot', ''), config)
         raise ValueError("requested episode is not playable")
     idle, maximum = token_policy(config)
     bgm_id = selected.bgm_id or (viewing_identities(db_path, [anime_id])[anime_id] if viewing_store else anime_id)

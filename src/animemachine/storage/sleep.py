@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import contextlib
+from contextvars import ContextVar
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,43 @@ class StorageUnavailableError(OSError):
 
 class StorageSleepingError(StorageUnavailableError):
     """The configured local library is in its daily quiet period."""
+
+
+_PLAYBACK_READ: ContextVar[frozenset[str]] = ContextVar('playback_read', default=frozenset())
+_DOWNLOAD_LIBRARY: ContextVar[str] = ContextVar('download_library', default='')
+
+
+def _key(path: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+@contextlib.contextmanager
+def continuing_playback(path: Path, roots: list[Path]):
+    """Scope a proven current-file continuation to this request's authorization.
+
+    Only the exact file and root authorization are exempt; this grants neither
+    directory traversal nor access to the next episode. Callers must additionally
+    verify the reopened file's identity against a prior successful transfer.
+    """
+    marker = _PLAYBACK_READ.set(frozenset(_key(item) for item in [path, *roots]))
+    try:
+        yield
+    finally:
+        _PLAYBACK_READ.reset(marker)
+
+
+@contextlib.contextmanager
+def download_library_access(config: dict[str, Any], *, wake: bool):
+    """Authorize the current download operation's root during quiet hours."""
+    root = str(config.get("deployment", {}).get("libraryUncRoot") or "").strip()
+    if not wake or not root:
+        yield
+        return
+    marker = _DOWNLOAD_LIBRARY.set(_key(root))
+    try:
+        yield
+    finally:
+        _DOWNLOAD_LIBRARY.reset(marker)
 
 
 @lru_cache(maxsize=4)
@@ -67,9 +106,14 @@ def _within(path: str | Path, root: str | Path) -> bool:
 def sleeping_path(path: str | Path, config: dict[str, Any] | None = None, *, now: dt.datetime | None = None) -> bool:
     config = current_config() if config is None else config
     root = str(config.get("deployment", {}).get("libraryUncRoot") or "").strip()
-    return bool(root and sleeping(config, now=now) and _within(path, root))
+    return bool(root and _DOWNLOAD_LIBRARY.get() != _key(root) and sleeping(config, now=now) and _within(path, root))
 
 
 def require_awake(path: str | Path, config: dict[str, Any] | None = None) -> None:
-    if sleeping_path(path, config) or (config is not None and sleeping_path(path)):
+    if _key(path) not in _PLAYBACK_READ.get() and (
+            sleeping_path(path, config) or (config is not None and sleeping_path(path))):
         raise StorageSleepingError("local_library_sleeping")
+
+
+def blocked_path(path: str | Path, config: dict[str, Any] | None = None) -> bool:
+    return _key(path) not in _PLAYBACK_READ.get() and sleeping_path(path, config)

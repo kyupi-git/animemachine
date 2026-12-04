@@ -67,7 +67,7 @@ Viewing records belong to each account and are shared by title details and Relea
 
 - **Title data**: new installations prepare recent titles and episode metadata first and begin fetching covers. Full relationships and credits are built in the background and merged by stable identity. Existing complete catalogs remain available, and committed stages survive interruptions. Weekly Archive checks run on Thursday at 02:12, UTC+8; one follow-up runs 24 hours later if needed, followed by the next weekly cycle.
 - **Covers**: releases include a selection of seasonal covers. Verified images enter the normal cache by title ID, preserving existing images. Network fetching prioritizes works you are browsing, then recent and older titles; each server and proxy route uses a separate connection environment.
-- **Media and resources**: scheduled folder scans and service syncs update collection status, episodes, and subscriptions.
+- **Media and releases** are checked on their own schedules. Weekly shows use recent release times. Collection editions and films follow separate schedules, with more frequent checks starting on a known release date. See the next check under **Background tasks → Scheduled release checks**.
 - **Ongoing tasks**: progress and recent valid results are saved. Unfinished work resumes after a restart; remote tasks retry when connectivity returns.
 
 Background work runs separately from page interactions. Diagnostics summarizes network, storage, image, and service status; Logs shows recent significant results.

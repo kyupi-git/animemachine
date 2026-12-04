@@ -39,6 +39,10 @@ def season_params(request: dict[str, Any]) -> dict[str, list[str]]:
     params = {"radar": ["1"], "media_type": ["tv"], "sort": ["recent_episode"],
               "limit": ["all"], "start_from": [start], "start_to": [end],
               "language": [str(request.get("language") or "en")]}
+    if request.get('continuingOnly') is True:
+        params['continuing'] = ['1']
+    elif request.get('includeContinuing') is True:
+        params['include_continuing'] = ['1']
     # Reuse the radar's global sort when a user explicitly changes a column.
     if request.get("sort"):
         params.update(sort=[str(request["sort"])], direction=[str(request.get("direction") or "asc")],
@@ -143,6 +147,7 @@ def queue(db_path: Path, rows: list[dict[str, Any]], config: dict[str, Any],
                          for item in selected)
             owners.extend([anime_id] * len(selected))
             groups.append({"animeId": anime_id, "bgmId": int(row["bgm_id"]), "title": title, "episode": anchor,
+                           'continuing':bool(row.get('continuing')),
                            "positionMs": record["positionMs"],
                            "episodes": [item.episode for item in selected], "count": len(selected),
                            "availableEpisodes": [item.episode for item in available]})
@@ -151,18 +156,22 @@ def queue(db_path: Path, rows: list[dict[str, Any]], config: dict[str, Any],
 
 def validate(items: list[playback.PlaybackItem], owners: list[int], groups: list[dict[str, Any]],
              config: dict[str, Any]) -> tuple[list[playback.PlaybackItem], list[int], list[dict[str, Any]]]:
-    """Validate local inventory at handoff, not while previewing or polling."""
+    """Check entry files at handoff; large indexed queues validate the rest on GET."""
     selected, identities = [], []
+    checked: set[int] = set()
+    deferred = len(items) > 100
     for item, owner in zip(items, owners):
         if item.locator.source_type == "local":
-            if sleeping_path(item.path, config):
+            if sleeping_path(item.path, config) or not playback._configured_path(item.path, config):
                 continue
-            try:
-                path = playback.authorize_media_path(item.path, config)
-                if not path.is_file() or (item.bytes and path.stat().st_size != item.bytes):
+            if not deferred or owner not in checked:
+                try:
+                    path = playback.authorize_media_path(item.path, config)
+                    if not path.is_file() or (item.bytes and path.stat().st_size != item.bytes):
+                        continue
+                except (path_policy.PathAuthorizationError, OSError):
                     continue
-            except (path_policy.PathAuthorizationError, OSError):
-                continue
+                checked.add(owner)
         selected.append(item)
         identities.append(owner)
     updated = []

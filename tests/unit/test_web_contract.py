@@ -306,7 +306,7 @@ class WebContractTests(unittest.TestCase):
         self.assertNotIn('value="occupied_review"', html)
         self.assertIn('localLibrary: "本地入库"', script)
         self.assertIn('externalReadOnly: "外部只读"', script)
-        self.assertIn('submittedDownload: "提交下载"', script)
+        self.assertIn('submittedDownload: "已提交"', script)
         self.assertIn('notInLibrary: "暂未入库"', script)
         self.assertEqual(3, script.count("notInLibrary:"))
         self.assertNotIn('notInLibrary: "未登记"', script)
@@ -356,7 +356,7 @@ class WebContractTests(unittest.TestCase):
         self.assertIn('overflow-x: auto', styles)
         self.assertIn('id="scanProgress"', html)
         self.assertIn('searchPoolNow: "检索 Torrent"', script)
-        self.assertIn('searchAniRss: "通过 Ani-RSS 查询资源"', script)
+        self.assertIn('searchAniRss: "通过 Ani-RSS 查询"', script)
         self.assertIn('id="aniRssMode"', html)
         self.assertIn('verifyWork: "立即核验"', script)
         self.assertNotIn('id="minimumDate"', html)
@@ -375,7 +375,10 @@ class WebContractTests(unittest.TestCase):
         self.assertIn('factHtml("original-name-fact"', script)
         self.assertIn('factHtml("tags-fact"', script)
         self.assertIn('label("theme", code)', script)
-        self.assertIn('resourceChoices(x.torrents, aniResources, id)', script)
+        self.assertIn('renderDetailResourceChoices(id, torrents, aniResources, options)', script)
+        self.assertIn('renderChoices({ expand: first })', script)
+        self.assertIn('id="subscribeWorkAniRss"', script)
+        self.assertIn('id="submitWorkTorrent"', script)
         self.assertNotIn('${esc(group.sample.name)}', script)
         self.assertIn('group.provider === "ani-rss" ? "Ani-RSS" : "Torrent"', script)
         self.assertIn('resourceResolutionText = (value, scan = "p")', script)
@@ -656,7 +659,7 @@ class WebContractTests(unittest.TestCase):
         self.assertIn('padding-right: 2ch', styles)
         self.assertIn('github.com/kyupi-git/animemachine', html)
         self.assertIn('detailDialog.scrollTop = 0', script)
-        detail = script[script.index('async function showDetail(id)'):script.index('function updateSelection()')]
+        detail = script[script.index('async function showDetail(id,'):script.index('function updateSelection()')]
         self.assertGreater(detail.index('queueCoverElement'), detail.index('showModalDialog(detailDialog)'))
 
     def test_bulk_plan_click_never_passes_pointer_event_as_routing_mode(self):

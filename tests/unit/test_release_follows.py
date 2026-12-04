@@ -42,7 +42,7 @@ class ReleaseFollowTests(unittest.TestCase):
              mock.patch.object(ani_rss, 'subscribe') as subscribe:
             search.return_value = {}
             self.assertTrue(self.check())
-            search.assert_called_once_with(self.database, 7, self.config)
+            search.assert_called_once_with(self.database, 7, self.config, manual=False, interested=True)
             subscribe.assert_called_once_with(self.database, 'ar-test', self.config, expected_bgm_id=123, create_only=True)
             self.assertFalse(self.check())
         self.assertEqual('subscribed', self.store.snapshot(1)[0]['state'])
@@ -61,7 +61,7 @@ class ReleaseFollowTests(unittest.TestCase):
 
     def test_cancel_while_searching_never_subscribes_or_resurrects_intent(self):
         self.store.save(1, 123, 'serial', {}, revision=0)
-        def search(*_args):
+        def search(*_args,**_kwargs):
             self.store.cancel(1, 123, 'serial', 1)
             return {}
         with mock.patch.object(ani_rss, 'state', return_value={}), \
@@ -134,7 +134,7 @@ class ReleaseFollowTests(unittest.TestCase):
 
     def test_replaced_catalog_identity_never_subscribes_the_old_numeric_id(self):
         self.store.save(1, 123, 'serial', {}, revision=0)
-        def replace(*_args):
+        def replace(*_args,**_kwargs):
             with contextlib.closing(sqlite3.connect(self.database)) as db, db:
                 db.execute('UPDATE anime_work SET bgm_id=456 WHERE id=7')
             return {}

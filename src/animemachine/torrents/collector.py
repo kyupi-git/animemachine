@@ -38,8 +38,10 @@ from .collector_state import CollectorState, namespaced_result_key
 from .metainfo import MAX_TORRENT_BYTES, inspect_bytes, read_torrent_file
 from ..network import tls as network_tls, transport as network_transport
 from ..network import registry as network_registry, hedging as network_hedging
+from ..network.health import Store as NetworkHealthStore
 from ..config.collector import settings as collector_settings
 from . import settings as managed_settings
+from ..background import publication_instant
 
 
 def _env_bool(name: str, default: str) -> bool:
@@ -52,7 +54,7 @@ DB_PATH = Path(os.getenv("TORRENT_COLLECTOR_DB", str(STATE / "collector.sqlite3"
 QUARANTINE = Path(os.getenv("TORRENT_COLLECTOR_QUARANTINE_DIR", str(STATE / "quarantine")))
 AUDIT_MODE = os.getenv("TORRENT_COLLECTOR_EXISTING_AUDIT_MODE", "report").strip().casefold()
 POLL = max(60, int(os.getenv("POLL_INTERVAL_SECONDS", os.getenv("TORRENT_COLLECTOR_POLL_INTERVAL_SECONDS", "3000"))))
-PAGE_DELAY = max(0.0, float(os.getenv("HISTORY_PAGE_DELAY_SECONDS", "1.5")))
+PAGE_DELAY = max(3.0, float(os.getenv("HISTORY_PAGE_DELAY_SECONDS", "3")))
 TIMEOUT = max(5, int(os.getenv("REQUEST_TIMEOUT_SECONDS", "60")))
 OUT_UID = int(os.getenv("PUID", os.getenv("OUTPUT_UID", "1000")))
 OUT_GID = int(os.getenv("PGID", os.getenv("OUTPUT_GID", "1000")))
@@ -438,7 +440,8 @@ def http_request_once(url, method="GET", data=None, headers=None, timeout=TIMEOU
                 raise ValueError("invalid Mikan page")
             return raw, mime
         (raw, mime), _, final = network_hedging.first_valid(mikan, path, capability="torrent" if torrent else "html",
-            validator=validate, headers=headers, timeout=timeout, max_bytes=max_bytes, hedge_delays=(0, .4, 1.0))
+            validator=validate, headers=headers, timeout=timeout, max_bytes=max_bytes, hedge_delays=(0, .4, 1.0),
+            health=NetworkHealthStore(STATE / 'network-health.sqlite3'))
         return raw, mime, final
     if not PROXY_ENABLED:
         return _shared_http_request_once(url, method=method, data=data, headers=headers, timeout=timeout, max_bytes=max_bytes)
@@ -567,6 +570,14 @@ def fetch_tokyotosho(term, page):
     return parse_tokyotosho_html(text), html_has_page(text, page + 1)
 
 
+def _row_publication(row: str) -> float | None:
+    stamp = re.search(r'\bdata-timestamp=["\'](\d{9,12})["\']', row)
+    if stamp:
+        return publication_instant(int(stamp[1]))
+    dated = re.search(r'\bdatetime=["\']([^"\']+)["\']', row)
+    return publication_instant(unescape(dated[1])) if dated else None
+
+
 def fetch_nyaa(term, page, order="desc"):
     params = {"f": "0", "c": "0_0", "q": term, "s": "id", "o": order, "p": str(page)}
     url = "https://nyaa.si/?" + urllib.parse.urlencode(params)
@@ -585,6 +596,7 @@ def fetch_nyaa(term, page, order="desc"):
             "title": a["text"],
             "details_url": absolute("https://nyaa.si/", href),
             "download_url": absolute("https://nyaa.si/", downloads[0]["href"]),
+            "published_at": _row_publication(row),
         })
     return items, html_has_page(text, page + 1)
 
@@ -606,6 +618,7 @@ def fetch_acgrip(term, page):
             "title": a["text"],
             "details_url": absolute("https://acg.rip/", a["href"]),
             "download_url": absolute("https://acg.rip/", downloads[0]["href"]),
+            "published_at": _row_publication(row),
         })
     return items, html_has_page(text, page + 1)
 
@@ -649,7 +662,8 @@ def fetch_mikan(term, page):
                     if title and download:
                         items.append({"id": "mikan:" + (link or download), "title": title,
                                       "details_url": urllib.parse.urljoin(feed_url, link),
-                                      "download_url": urllib.parse.urljoin(feed_url, download)})
+                                      "download_url": urllib.parse.urljoin(feed_url, download),
+                                      "published_at": publication_instant(entry.findtext('pubDate'))})
             except (OSError, RuntimeError, ValueError, httpx.HTTPError, ET.ParseError) as exc:
                 failures.append(exc)
         if ids and len(failures) == len(ids):
@@ -1251,7 +1265,6 @@ def main(*, self_test: bool = False, audit_only: bool = False, once: bool = Fals
         log("torrent-collector starting")
         log(f"output={OUT}; state={STATE}; search_ruleset={SEARCH_RULESET_ID}; filter_ruleset={FILTER_RULESET_ID}")
         log(f"search_terms={len(SEARCH_TERMS)}; audit={AUDIT_MODE}; network={'SOCKS5h '+PROXY_HOST+':'+str(PROXY_PORT)+' -> adaptive fallback' if PROXY_ENABLED else 'adaptive proxy/system/direct'}")
-        next_native_incremental_at = 0.0
         while True:
             _managed_config = managed_settings.read(catalog_path_from_env(), _managed_config)
             options = collector_settings(_managed_config or {})['pool']
@@ -1267,10 +1280,9 @@ def main(*, self_test: bool = False, audit_only: bool = False, once: bool = Fals
                 _bump("pool_" + key, value)
             cycle_saved += run_discovery_reevaluation()
             cycle_saved += run_retry_queue()
-            now = time.monotonic()
-            if now >= next_native_incremental_at:
+            if state.incremental_due(POLL):
                 cycle_saved += run_native_incremental()
-                next_native_incremental_at = time.monotonic() + POLL
+                state.finish_incremental()
             if options['historyEnabled'] and not full_history_complete():
                 cycle_saved += run_full_history()
             if options['historyEnabled'] and not native_history_complete():

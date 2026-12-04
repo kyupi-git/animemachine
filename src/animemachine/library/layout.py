@@ -52,6 +52,20 @@ WINDOWS_UNSAFE_TRANSLATION = str.maketrans({
 TITLE_PUNCTUATION_TRANSLATION = str.maketrans({
     char: chr(ord(char) + 0xFEE0) for char in "!\"#$%&'()*+,-./:;<=>?@[\\]^`{|}~"
 })
+EPISODE_SEGMENT_RE = re.compile(
+    r'(?i)^(?:(?:19|20)\d{2}[ _]+)?(?:ep(?:isodes?)?[ ._-]*)?'
+    r'(?P<start>\d{1,6})\s*[-－—–~～至]\s*(?:ep?[ ._-]*)?(?P<end>\d{1,6})?$'
+)
+
+
+def episode_segment(name: str) -> tuple[int, int | None] | None:
+    """Recognize a physical episode bucket, never a season or a work identity."""
+    match = EPISODE_SEGMENT_RE.fullmatch(unicodedata.normalize('NFKC', name).strip())
+    if not match:
+        return None
+    first = int(match['start'])
+    last = int(match['end']) if match['end'] else None
+    return (first, last) if last is None or first <= last else None
 
 
 def compact(value: str | None) -> str:
@@ -169,6 +183,14 @@ def franchise_title(rows: Iterable[Mapping[str, Any]]) -> str:
     return strip_season_suffix(title)
 
 
+def series_directory_name(rows: list[Mapping[str, Any]], template: str) -> str:
+    """Use a single Catalog-derived series name for all of its works."""
+    months = [str(row["start_month"]).replace("-", "_") for row in rows
+              if re.fullmatch(r"\d{4}-\d{2}", str(row.get("start_month") or ""))]
+    first, last = (min(months), max(months)) if months else ("20XX_XX", "20XX_XX")
+    return format_series_directory(template, start=first, end=last, title=franchise_title(rows))
+
+
 def find_supplement_owner(
     supplement: Mapping[str, Any],
     component: Iterable[Mapping[str, Any]],
@@ -251,7 +273,8 @@ def compound_title_from_evidence(primary: str, aliases: Iterable[str], evidence_
 class ExistingPathIndex:
     """Small structural index used before creating any physical target."""
 
-    def __init__(self, root: Path, ignored: Iterable[str] = (), *, config: dict[str, Any] | None = None) -> None:
+    def __init__(self, root: Path, ignored: Iterable[str] = (), *, config: dict[str, Any] | None = None,
+                 dates: set[str] | None = None) -> None:
         self.root = root
         self.config = config
         require_awake(root, config)
@@ -273,11 +296,11 @@ class ExistingPathIndex:
                     for child in top.iterdir():
                         require_awake(root, self.config)
                         match = WORK_DIRECTORY_RE.fullmatch(child.name) if not child.is_symlink() and not is_junction(child) and stat.S_ISDIR(child.lstat().st_mode) else None
-                        if match:
+                        if match and (dates is None or match.group("date") in dates):
                             self._append(child, top, match.group("date"), match.group("title"))
                     continue
                 work = WORK_DIRECTORY_RE.fullmatch(top.name)
-                if work:
+                if work and (dates is None or work.group("date") in dates):
                     self._append(top, None, work.group("date"), work.group("title"))
         except OSError as exc:
             raise StorageUnavailableError(exc.errno or 0, f"library storage unavailable: {root}") from exc

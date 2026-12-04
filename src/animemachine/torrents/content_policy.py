@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import sqlite3
 import unicodedata
@@ -11,6 +12,19 @@ from typing import Any, Callable
 
 
 ADULT_TAGS = frozenset({'nsfw', 'r18', 'r18+', 'r-18', 'r-18+', 'hentai', '成人动画', '成人動畫', '里番', '裏番', '18禁'})
+
+
+@functools.lru_cache(maxsize=4096)
+def excluded_tag(value: str | None) -> bool:
+    return unicodedata.normalize('NFKC', str(value or '')).strip().casefold() in ADULT_TAGS
+
+
+def allowed_catalog_sql(alias: str = 'w') -> str:
+    """Indexed predicate for the current Catalog schema (fixed internal aliases)."""
+    if not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', alias):
+        raise ValueError('invalid catalog alias')
+    return (f'COALESCE({alias}.is_nsfw,0)=0 AND NOT EXISTS(SELECT 1 FROM anime_tag ct '
+            f'WHERE ct.anime_id={alias}.id AND anm_excluded_tag(ct.tag))')
 
 
 def marked(value: Any) -> bool:
@@ -34,12 +48,22 @@ def blocked(db: sqlite3.Connection, anime_id: int) -> bool:
     columns = {str(row[1]) for row in db.execute('PRAGMA table_info(anime_work)')}
     if 'is_nsfw' in columns:
         row = db.execute('SELECT is_nsfw FROM anime_work WHERE id=?', (anime_id,)).fetchone()
-        if row:
-            return marked(row[0])
+        if row and marked(row[0]):
+            return True
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='anime_tag'").fetchone():
-        return any(unicodedata.normalize('NFKC', str(row[0])).strip().casefold() in ADULT_TAGS
+        return any(excluded_tag(row[0])
                    for row in db.execute('SELECT tag FROM anime_tag WHERE anime_id=?', (anime_id,)))
     return False
+
+
+def excluded_ids(db: sqlite3.Connection) -> set[int]:
+    """Apply the same flags and normalized tags in bulk before discovery/queueing."""
+    columns = {str(row[1]) for row in db.execute('PRAGMA table_info(anime_work)')}
+    result = {int(row[0]) for row in db.execute('SELECT id FROM anime_work WHERE is_nsfw=1')} if 'is_nsfw' in columns else set()
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='anime_tag'").fetchone():
+        result.update(int(row[0]) for row in db.execute('SELECT anime_id,tag FROM anime_tag')
+                      if excluded_tag(row[1]))
+    return result
 
 
 def require_allowed(db_path: Path, anime_id: int) -> None:

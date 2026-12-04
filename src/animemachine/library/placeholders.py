@@ -35,10 +35,27 @@ def _guard(root: Path, target: Path) -> None:
 def create(metadata_db: Path, runtime_db: Path, config: dict[str, Any], *,
            progress: Callable[[dict[str, Any]], None] | None = None,
            throttle: Callable[[], None] | None = None) -> dict[str, Any]:
+    from .migration import scan_reservation
+    configured = str(config.get('deployment', {}).get('libraryUncRoot') or '').strip()
+    if not configured:
+        raise ValueError('connect a writable local library first')
+    root = Path(configured)
+    with scan_reservation(root, metadata_db) as acquired:
+        if not acquired:
+            raise ValueError('migration_busy')
+        return _create(metadata_db, runtime_db, config, progress=progress, throttle=throttle)
+
+
+def _create(metadata_db: Path, runtime_db: Path, config: dict[str, Any], *,
+            progress: Callable[[dict[str, Any]], None] | None = None,
+            throttle: Callable[[], None] | None = None) -> dict[str, Any]:
     configured = str(config.get("deployment", {}).get("libraryUncRoot") or "").strip()
     if not configured:
         raise ValueError("connect a writable local library first")
     root = Path(configured).absolute()
+    from .migration import active
+    if active(root,metadata_db):
+        raise ValueError('migration_busy')
     require_awake(root, config)
     if status_for_path(root, require_write=True, timeout=4.0, config=config).state != AVAILABLE or not root.is_dir():
         raise StorageUnavailableError("the local library is unavailable or read-only")
@@ -66,6 +83,8 @@ def create(metadata_db: Path, runtime_db: Path, config: dict[str, Any], *,
             if throttle:
                 throttle()
             require_awake(root, config)
+            if active(root,metadata_db):
+                raise ValueError('migration_busy')
             anime = meta.execute("SELECT * FROM anime_work WHERE id=?", (anime_id,)).fetchone()
             created_paths: list[tuple[Path, tuple[int, int]]] = []
             event_id = None

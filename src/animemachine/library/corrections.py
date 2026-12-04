@@ -17,6 +17,10 @@ CREATE TABLE IF NOT EXISTS external_media_override(
  PRIMARY KEY(source_id,absolute_path)
 );
 CREATE INDEX IF NOT EXISTS ix_media_override_path ON external_media_override(absolute_path);
+CREATE TABLE IF NOT EXISTS external_media_correction_batch(
+ batch_id TEXT PRIMARY KEY,digest TEXT NOT NULL,plan_json TEXT NOT NULL,state TEXT NOT NULL,
+ created_at REAL NOT NULL,after_json TEXT
+);
 '''
 AUTO_FIELDS = ('anime_id','match_state','episode_number','evidence_json')
 
@@ -53,7 +57,7 @@ def folders(db_path: Path, *, query: str = '', all_files: bool = False, offset: 
 
 def apply_overrides(db: sqlite3.Connection, *, table: str = 'external_media_file', source_id: str | None = None,
                     refresh_original: bool = False) -> None:
-    if table not in {'external_media_file', 'scan_file'}:
+    if table not in {'external_media_file', 'scan_file', 'publish_file'}:
         raise ValueError('invalid_media_inventory')
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_media_override'").fetchone():
         return
@@ -74,60 +78,73 @@ def apply_overrides(db: sqlite3.Connection, *, table: str = 'external_media_file
             (anime_id, episode, source, path, size, modified))
 
 
-def update(db_path: Path, request: dict[str, Any]) -> dict[str, Any]:
-    rows = request.get('files')
-    undo = request.get('undo', False)
-    bgm_id = request.get('bgmId')
-    if (not isinstance(rows, list) or not 1 <= len(rows) <= 500 or type(undo) is not bool
-            or (not undo and (type(bgm_id) is not int or not 0 < bgm_id < 10**12))):
-        raise ValueError('invalid_media_correction')
+@contextlib.contextmanager
+def writer(db_path: Path, connection: sqlite3.Connection | None = None):
+    if connection is not None:
+        yield connection
+        return
     with contextlib.closing(sqlite3.connect(db_path, timeout=15)) as db:
         db.row_factory = sqlite3.Row
         with db:
             db.execute('BEGIN IMMEDIATE')
-            work = db.execute('SELECT id FROM anime_work WHERE bgm_id=?', (bgm_id,)).fetchone() if not undo else None
-            if not undo and work is None:
-                raise ValueError('anime_not_found')
-            seen = set()
-            for item in rows:
-                if not isinstance(item, dict):
-                    raise ValueError('invalid_media_correction')
-                source, path = item.get('sourceId'), item.get('path')
-                if not isinstance(source, str) or not isinstance(path, str) or (source,path) in seen:
-                    raise ValueError('invalid_media_correction')
-                seen.add((source,path))
-                row = db.execute('''SELECT f.*,s.root_path FROM external_media_file f
-                    JOIN external_library_source s USING(source_id) WHERE f.source_id=? AND f.absolute_path=?''',
-                    (source, path)).fetchone()
-                if row is None or str(item.get('size')) != str(row['size']) or str(item.get('modified')) != str(row['mtime_ns']):
-                    raise ValueError('media_inventory_changed')
-                try:
-                    Path(path).relative_to(Path(row['root_path']))
-                except ValueError as exc:
-                    raise ValueError('invalid_media_correction') from exc
-                prior = db.execute('SELECT * FROM external_media_override WHERE source_id=? AND absolute_path=?',
-                                   (source,path)).fetchone()
-                if item.get('revision', 0) != (prior['revision'] if prior else 0):
-                    raise ValueError('media_correction_conflict')
-                if undo:
-                    if prior:
-                        original = json.loads(prior['original_json'])
-                        if prior['size'] == row['size'] and prior['mtime_ns'] == row['mtime_ns']:
-                            db.execute('''UPDATE external_media_file SET anime_id=?,match_state=?,episode_number=?,evidence_json=?
-                                WHERE source_id=? AND absolute_path=?''', (*[original[key] for key in AUTO_FIELDS],source,path))
-                        db.execute('DELETE FROM external_media_override WHERE source_id=? AND absolute_path=?', (source,path))
-                    continue
-                episode = item.get('episode')
-                if episode is not None and (type(episode) not in {int,float} or not 0 <= episode <= 100000):
-                    raise ValueError('invalid_episode')
-                original = (prior['original_json'] if prior and prior['size'] == row['size'] and prior['mtime_ns'] == row['mtime_ns']
-                            else json.dumps({key: row[key] for key in AUTO_FIELDS}))
-                db.execute('''INSERT INTO external_media_override VALUES(?,?,?,?,?,?,?,?,?)
-                    ON CONFLICT(source_id,absolute_path) DO UPDATE SET bgm_id=excluded.bgm_id,
-                    episode_number=excluded.episode_number,revision=excluded.revision,
-                    original_json=excluded.original_json,size=excluded.size,mtime_ns=excluded.mtime_ns,
-                    updated_at=excluded.updated_at''',
-                    (source,path,bgm_id,episode,(prior['revision'] if prior else 0)+1,
-                     original,row['size'],row['mtime_ns'],time.time()))
-            apply_overrides(db)
+            yield db
+
+
+def update(db_path: Path, request: dict[str, Any], *, connection: sqlite3.Connection | None = None) -> dict[str, Any]:
+    rows = request.get('files')
+    undo = request.get('undo', False)
+    bgm_id = request.get('bgmId')
+    if (not isinstance(rows, list) or not 1 <= len(rows) <= 10000 or type(undo) is not bool
+            or (not undo and (type(bgm_id) is not int or not 0 < bgm_id < 10**12))):
+        raise ValueError('invalid_media_correction')
+    with writer(db_path, connection) as db:
+        return _apply(db, rows, bgm_id, undo)
+
+
+def _apply(db: sqlite3.Connection, rows: list[dict[str, Any]], bgm_id: int | None, undo: bool) -> dict[str, Any]:
+    work = db.execute('SELECT id FROM anime_work WHERE bgm_id=?', (bgm_id,)).fetchone() if not undo else None
+    if not undo and work is None:
+        raise ValueError('anime_not_found')
+    seen = set()
+    for item in rows:
+        if not isinstance(item, dict):
+            raise ValueError('invalid_media_correction')
+        source, path = item.get('sourceId'), item.get('path')
+        if not isinstance(source, str) or not isinstance(path, str) or (source,path) in seen:
+            raise ValueError('invalid_media_correction')
+        seen.add((source,path))
+        row = db.execute('''SELECT f.*,s.root_path FROM external_media_file f
+            JOIN external_library_source s USING(source_id) WHERE f.source_id=? AND f.absolute_path=?''',
+            (source, path)).fetchone()
+        if row is None or str(item.get('size')) != str(row['size']) or str(item.get('modified')) != str(row['mtime_ns']):
+            raise ValueError('media_inventory_changed')
+        try:
+            Path(path).relative_to(Path(row['root_path']))
+        except ValueError as exc:
+            raise ValueError('invalid_media_correction') from exc
+        prior = db.execute('SELECT * FROM external_media_override WHERE source_id=? AND absolute_path=?',
+                           (source,path)).fetchone()
+        if item.get('revision', 0) != (prior['revision'] if prior else 0):
+            raise ValueError('media_correction_conflict')
+        if undo:
+            if prior:
+                original = json.loads(prior['original_json'])
+                if prior['size'] == row['size'] and prior['mtime_ns'] == row['mtime_ns']:
+                    db.execute('''UPDATE external_media_file SET anime_id=?,match_state=?,episode_number=?,evidence_json=?
+                        WHERE source_id=? AND absolute_path=?''', (*[original[key] for key in AUTO_FIELDS],source,path))
+                db.execute('DELETE FROM external_media_override WHERE source_id=? AND absolute_path=?', (source,path))
+            continue
+        episode = item.get('episode')
+        if episode is not None and (type(episode) not in {int,float} or not 0 <= episode <= 100000):
+            raise ValueError('invalid_episode')
+        original = (prior['original_json'] if prior and prior['size'] == row['size'] and prior['mtime_ns'] == row['mtime_ns']
+                    else json.dumps({key: row[key] for key in AUTO_FIELDS}))
+        db.execute('''INSERT INTO external_media_override VALUES(?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(source_id,absolute_path) DO UPDATE SET bgm_id=excluded.bgm_id,
+            episode_number=excluded.episode_number,revision=excluded.revision,
+            original_json=excluded.original_json,size=excluded.size,mtime_ns=excluded.mtime_ns,
+            updated_at=excluded.updated_at''',
+            (source,path,bgm_id,episode,(prior['revision'] if prior else 0)+1,
+             original,row['size'],row['mtime_ns'],time.time()))
+    apply_overrides(db)
     return {'updated': len(rows), 'undone': undo}

@@ -13,6 +13,50 @@ from animemachine.torrents import submit as MODULE
 
 
 class SubmitPlanValidationTests(unittest.TestCase):
+    def test_large_download_queue_checks_conflicts_on_later_pages(self):
+        with tempfile.TemporaryDirectory() as raw, tempfile.NamedTemporaryFile(suffix=".torrent") as torrent:
+            files = [{"index": 0, "oldPath": "a.mkv", "newPath": "a.mkv", "length": 1, "selected": True,
+                      "action": "add_missing", "finalPath": str(Path(raw) / "a.mkv")}]
+            plan = self.plan(torrent.name, "create", files)
+            plan["approved"] = True
+            plan["libraryRoot"] = raw
+            plan["jobs"].append({**plan["jobs"][0], "infoHash": "b"*40, "savePath": MODULE.QBT_ROOT + "/Another"})
+            rows = [{"hash": f"{i:040x}", "save_path": "/Unrelated"} for i in range(4096)]
+            rows[-1]["save_path"] = plan["jobs"][1]["savePath"]
+            pages = []
+            client = mock.Mock()
+            client.request.side_effect = lambda route, **_: "2.16.2" if route == "app/webapiVersion" else "v5.3.1"
+            def read_page(route, fields):
+                if route == "app/getDirectoryContent":
+                    return []
+                start, limit = int(fields["offset"]), int(fields["limit"])
+                pages.append((start, limit))
+                if limit > 64:
+                    raise MODULE.TaskPageTooLarge
+                return rows[start:start+limit]
+            client.get_json.side_effect = read_page
+            with self.assertRaisesRegex(MODULE.SubmissionError, "qbittorrent_task_conflict"):
+                MODULE.apply_plan(plan, client)
+            self.assertEqual([(0, 512), (0, 256), (0, 128), (0, 64), (63, 64)], pages[:5])
+            self.assertEqual((4095, 64), pages[-1])
+            client.post.assert_not_called()
+
+    def test_unreachable_downloader_has_actionable_error(self):
+        client = MODULE.Client("http://localhost:8080", "example", False)
+        with mock.patch.object(MODULE.transport, "request", side_effect=MODULE.httpx.ConnectError("Connection refused")):
+            with self.assertRaisesRegex(MODULE.SubmissionError, "^qbittorrent_unreachable$"):
+                client.request("app/version", method="GET")
+
+    def test_downloader_task_deleted_between_pages_is_detected(self):
+        rows = [{"hash": f"{i:040x}"} for i in range(8)]
+        def read_page(fields):
+            start, limit = int(fields["offset"]), int(fields["limit"])
+            if start:
+                return rows[1:][start:start+limit]
+            return rows[start:start+limit]
+        with self.assertRaisesRegex(RuntimeError, "qbittorrent_invalid_task_list"):
+            list(MODULE.iter_tasks(read_page, page_size=3))
+
     def test_remote_duplicate_file_indexes_are_rejected_before_any_write(self):
         files = [{"index": 0, "name": "a.mkv", "size": 10, "priority": 1}]
         job = {"infoHash": "a"*40, "files": [{"index": 0, "oldPath": "a.mkv", "newPath": "b.mkv", "length": 10, "selected": True}]}

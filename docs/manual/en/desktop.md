@@ -10,8 +10,6 @@ This chapter gets AnimeMachine running in your browser. Connect qBittorrent or A
 4. Open the extracted folder, double-click **`AnimeMachine.cmd`**, and leave the startup window open.
 5. Open **<http://localhost:8787>** in your browser.
 
-![Windows startup window, extracted files, and home page](../../images/manual/windows-release.en.png)
-
 **Expected result:** the AnimeMachine sign-in page appears. Find the initial username and password in the startup window, then continue to [First login](first-use.md).
 
 The package includes its runtime. Use the same launcher next time. Closing the startup window stops the app.

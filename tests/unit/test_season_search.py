@@ -13,6 +13,18 @@ from animemachine.integrations.season_search import SeasonSearch, movie_search_c
 
 
 class SeasonSearchTests(unittest.TestCase):
+    def test_long_tv_search_is_a_separate_resumable_scope_without_movie_discovery(self):
+        with tempfile.TemporaryDirectory() as folder,mock.patch.object(ani_rss,'state',return_value={'connection_state':'ready','credentialConfigured':True}):
+            config=mock.Mock();config.read.return_value={}
+            query=mock.Mock(return_value={'items':[{'id':1}]})
+            scan=SeasonSearch(Path(folder)/'catalog.sqlite3',config,query,contextlib.nullcontext)
+            with mock.patch.object(ani_rss,'search',return_value={'found':1}):
+                scan.start('2026-09','2026-11','en',continuing=True)
+                scan.thread.join(5)
+            self.assertEqual('complete',scan.status()['state'])
+            self.assertTrue(scan.status()['continuing'])
+            self.assertEqual(1,query.call_count)
+            self.assertEqual(['1'],query.call_args.args[1]['continuing'])
     def test_legacy_resource_conflict_becomes_resumable_and_retry_clears_old_error(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(ani_rss, 'state', return_value={'connection_state': 'ready', 'credentialConfigured': True}):
             path = Path(folder) / '.season-search-state.json'
@@ -31,7 +43,7 @@ class SeasonSearchTests(unittest.TestCase):
             self.assertEqual(2, scan.status()['done'])
             self.assertIsNone(scan.status()['error'])
 
-    def test_movie_discovery_covers_one_year_and_excludes_future_or_older_premieres(self):
+    def test_movie_discovery_covers_three_calendar_years_and_excludes_future_premieres(self):
         query = mock.Mock(return_value={"items": [
             {"id": index, "media_code": media, "raw_date": date, "start_month": month}
             for index, media, date, month in [
@@ -44,10 +56,10 @@ class SeasonSearchTests(unittest.TestCase):
                 (7, "movie", "unknown", "2026-00"),
             ]]})
         rows = movie_search_candidates(Path("unused"), query, {}, "en", today=dt.date(2026, 10, 9))
-        self.assertEqual([1, 4, 6], [row["id"] for row in rows])
-        self.assertEqual(["2025-10"], query.call_args.args[1]["start_from"])
+        self.assertEqual([1, 2, 4, 6], [row["id"] for row in rows])
+        self.assertEqual(["2023-10"], query.call_args.args[1]["start_from"])
         movie_search_candidates(Path("unused"), query, {}, "en", today=dt.date(2028, 2, 29))
-        self.assertEqual(["2027-02"], query.call_args.args[1]["start_from"])
+        self.assertEqual(["2025-02"], query.call_args.args[1]["start_from"])
 
     def test_season_search_discovers_older_movies_once_after_visible_titles(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(ani_rss, "state", return_value={

@@ -11,7 +11,7 @@
 
 ## オフライン更新パッケージをアップロードする
 
-0.5.1 以降は同じページからアップロードできます。
+同じページからオフライン更新パッケージをアップロードできます。Docker の 0.5.x から 0.6.0 に更新する場合は、下記のイメージ更新手順を使用します。
 
 1. ダウンロード可能な機器で、導入方法に対応する `.anm-update.zip` を取得します。
 2. **設定 → 更新の確認** でファイルを選んでアップロードします。
@@ -22,24 +22,25 @@
 | 導入方法 | 更新パッケージ |
 | --- | --- |
 | Windows 版 | `AnimeMachine-バージョン-windows.anm-update.zip` |
-| Docker | `AnimeMachine-バージョン-docker.anm-update.zip` |
+| Linux・macOS 版 | `AnimeMachine-バージョン-OS-アーキテクチャ.anm-update.zip` |
+| Docker アプリの更新 | `AnimeMachine-バージョン-docker.anm-update.zip`。実行環境が共通のバージョンに対応 |
 
 通常の `release-windows.zip` は展開用の完全パッケージ、Docker の `tar.gz` はオフラインイメージです。アップロード用とは用途が異なります。形式や検証結果が不正な場合は、現在のバージョンを引き続き使用します。
 
-## Docker 0.5.0 からのオフライン更新
+## Docker イメージのオフライン更新
 
 オフラインイメージは [Releases](https://github.com/kyupi-git/animemachine/releases/latest) から取得できます。Intel / AMD は `amd64`、ARM は `arm64` を選びます。
 
-0.5.0 にはアップロード欄がないため、先にローカルイメージから更新します。
+0.5.x から 0.6.0 に更新する場合は新しい Docker イメージが必要です。NAS がレジストリーに接続できない場合は、以下の手順で更新します。
 
-1. `AnimeMachine-0.5.2-docker-linux-amd64.tar.gz` を NAS へ転送します。Intel・AMD 用のため、ARM 機器は対応するイメージを選びます。
+1. `AnimeMachine-0.6.0-docker-linux-amd64.tar.gz` を NAS へ転送します。Intel・AMD 用のため、ARM 機器は対応するイメージを選びます。
 2. ターミナルで読み込みます。
 
 ```sh
-docker load -i AnimeMachine-0.5.2-docker-linux-amd64.tar.gz
+docker load -i AnimeMachine-0.6.0-docker-linux-amd64.tar.gz
 ```
 
-3. プロジェクトの `.env` に `ANM_IMAGE=animemachine:0.5.2` を設定します。標準のフル構成は `TORRENT_COLLECTOR_IMAGE=animemachine:0.5.2` も指定します。
+3. プロジェクトの `.env` に `ANM_IMAGE=animemachine:0.6.0` を設定します。標準のフル構成は `TORRENT_COLLECTOR_IMAGE=animemachine:0.6.0` も指定します。
 4. 同じ場所で `docker compose up -d --pull never` を実行し、ページとバージョンを確認します。
 
 独自の Compose にイメージ名を直接指定している場合は、対象サービスの `image` を変更します。マウント、環境設定、データの場所は引き継ぎます。

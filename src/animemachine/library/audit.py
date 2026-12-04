@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable
 from ..torrents import runtime as runtime_catalog
 from ..config.policy import ConfigStore
 from ..storage import AVAILABLE, StorageUnavailableError, status_for_path
-from ..storage.path_policy import PathAuthorizationError, authorize_existing, is_junction, open_authorized
+from ..storage.path_policy import PathAuthorizationError, authorize_existing, open_authorized
 from ..storage.sleep import StorageSleepingError, require_awake
 from . import inventory
 
@@ -95,7 +95,8 @@ def _expected(db: sqlite3.Connection, anime_id: int, info_hash: str) -> list[dic
 
 
 def _observed(paths: Iterable[str], cache: dict[str, list[dict[str, Any]]] | None = None,
-              config: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+              config: dict[str, Any] | None = None, *, db_path: Path | None = None,
+              force: bool = True) -> list[dict[str, Any]]:
     """Return file signatures while scanning each physical root at most once.
 
     Several logical works can intentionally share one series or merged-season
@@ -125,28 +126,10 @@ def _observed(paths: Iterable[str], cache: dict[str, list[dict[str, Any]]] | Non
             if cache is not None:
                 cache[cache_key] = []
             continue
-        found = []
-        pending = [str(root)]
-        while pending:
-            require_awake(root, config)
-            directory = pending.pop()
-            try:
-                with os.scandir(directory) as entries:
-                    for item in entries:
-                        require_awake(root, config)
-                        lowered = item.name.casefold()
-                        if is_junction(item.path):
-                            continue
-                        if item.is_dir(follow_symlinks=False):
-                            if lowered not in {".anm-history", ".anm-staging"}:
-                                pending.append(item.path)
-                        elif item.is_file(follow_symlinks=False) and lowered not in {"empty.txt", "deprecated.txt"}:
-                            info = item.stat(follow_symlinks=False)
-                            found.append({**_signature(item.path, info.st_size, runtime_catalog.file_kind(
-                                              inventory.relative_kind_path(item.path, root))),
-                                          "modifiedAt": info.st_mtime_ns / 1_000_000_000})
-            except OSError as exc:
-                raise StorageUnavailableError(exc.errno or 0, f"storage unavailable: {root}") from exc
+        found = [{**_signature(item['path'], item['bytes'], runtime_catalog.file_kind(
+                       inventory.relative_kind_path(item['path'], root))), 'modifiedAt': item['modifiedAt']}
+                 for item in inventory.walk_metadata(root, db_path=db_path, config=config, force=force)
+                 if Path(item['path']).name.casefold() not in {'empty.txt', 'deprecated.txt'}]
         if cache is not None:
             cache[cache_key] = found
         rows.extend(found)
@@ -195,7 +178,28 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
           progress: Callable[[dict[str, int]], None] | None = None,
           commit_every: int = 100,
           throttle: Callable[[], None] | None = None,
-          priority: Callable[[], int | None] | None = None) -> dict[str, int]:
+          priority: Callable[[], int | None] | None = None, force: bool = True,
+          verify_hashes: bool = True) -> dict[str, int]:
+    from .migration import scan_reservation
+    root = Path(str(config.get('deployment', {}).get('libraryUncRoot') or '/Library'))
+    with scan_reservation(root, db_path) as acquired:
+        if not acquired:
+            return {'updated': 0, 'skipped': len(anime_ids or []), 'unavailable': 0,
+                    'total': len(anime_ids or []), 'deferred': 1}
+        return _audit(db_path, config, anime_ids=anime_ids, progress=progress, commit_every=commit_every,
+                      throttle=throttle, priority=priority, force=force, verify_hashes=verify_hashes)
+
+
+def _audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None = None,
+          progress: Callable[[dict[str, int]], None] | None = None,
+          commit_every: int = 100,
+          throttle: Callable[[], None] | None = None,
+          priority: Callable[[], int | None] | None = None, force: bool = True,
+          verify_hashes: bool = True) -> dict[str, int]:
+    from .migration import active
+    library_root=Path(str(config.get('deployment',{}).get('libraryUncRoot') or '/Library'))
+    if active(library_root,db_path):
+        return {'updated':0,'skipped':len(anime_ids or []),'unavailable':0,'total':len(anime_ids or []),'deferred':1}
     with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA journal_mode=WAL")
@@ -203,6 +207,10 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
         db.execute("PRAGMA busy_timeout=60000")
         runtime_catalog.migrate_overlay(db)
         ids = anime_ids if anime_ids is not None else [int(row[0]) for row in db.execute("SELECT DISTINCT anime_id FROM runtime_work WHERE library_state='existing'")]
+        if not force:
+            recent = {int(row[0]) for row in db.execute("""SELECT anime_id FROM runtime_completeness
+                WHERE assessed_at>datetime('now','-6 hours') AND assessed_at<=datetime('now','+1 minute')""")}
+            ids = [identity for identity in ids if identity not in recent]
         updated = skipped = unavailable = 0
         observed_cache: dict[str, list[dict[str, Any]]] = {}
         def report() -> None:
@@ -215,6 +223,10 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
                           "files": sum(len(rows) for rows in observed_cache.values())})
         pending = list(ids)
         while pending:
+            if active(library_root,db_path):
+                skipped+=len(pending)
+                report()
+                return {'updated':updated,'skipped':skipped,'unavailable':unavailable,'total':len(ids),'deferred':1}
             requested = priority() if priority else None
             anime_id = requested if requested in pending else pending[0]
             pending.remove(anime_id)
@@ -229,11 +241,16 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
                     require_awake(root, config)
                     for work in works:
                         authorize_existing(str(work[0]), [root], config=config)
-                observed = _observed((str(row[0]) for row in works), observed_cache, config)
+                observed = _observed((str(row[0]) for row in works), observed_cache, config,
+                                     db_path=db_path, force=force)
+                if active(library_root,db_path):
+                    skipped+=1
+                    report()
+                    continue
                 for target, _origin in works:
                     key = inventory.owner_key(target)
                     inventory.replace_owner(db, str(target), observed_cache.get(key, []))
-            except StorageSleepingError:
+            except (StorageSleepingError, inventory.ScanDeferred):
                 skipped += 1
                 report()
                 continue
@@ -261,7 +278,7 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
             score = distribution_similarity(expected, observed)
             basis = "managed_completed" if completed and score == 100.0 else "metadata_distribution"
             exact = {"compared": 0, "matched": 0, "mismatched": 0, "unavailable": 0}
-            if config.get("differentialPlanning", {}).get("samePathSizePolicy") == "hash_and_skip":
+            if verify_hashes and config.get("differentialPlanning", {}).get("samePathSizePolicy") == "hash_and_skip":
                 exact = _verify_hash_baselines(db, [str(row[0]) for row in works], throttle, config)
                 if exact["mismatched"]:
                     score = 0.0
@@ -284,6 +301,42 @@ def audit(db_path: Path, config: dict[str, Any], *, anime_ids: list[int] | None 
             progress({"updated": updated, "skipped": skipped, "unavailable": unavailable,
                       "processed": len(ids), "total": len(ids)})
         return {"updated": updated, "skipped": skipped, "unavailable": unavailable, "total": len(ids)}
+
+
+def enqueue(db_path: Path, anime_ids: Iterable[int], *, db: sqlite3.Connection) -> None:
+    """Persist completion events before the downloader snapshot is committed."""
+    from .. import background
+    ids = set(anime_ids)
+    if not ids:
+        return
+    store = background.for_catalog(db_path)
+    for identity in ids:
+        row = db.execute('SELECT bgm_id FROM anime_work WHERE id=?', (identity,)).fetchone()
+        if row:
+            bgm_id = int(row[0])
+            store.enqueue(f'library-audit:{bgm_id}', {'bgmId': bgm_id})
+
+
+def process_pending(db_path: Path, config: dict[str, Any], *, limit: int = 3,
+                    throttle: Callable[[], None] | None = None) -> int:
+    """Retry only affected titles after sleep, relocation or an interrupted scan."""
+    from .. import background
+    if not db_path.is_file():
+        return 0
+    store = background.for_catalog(db_path)
+    completed = 0
+    for event in store.pending('library-audit:', limit=limit):
+        try:
+            with contextlib.closing(sqlite3.connect(db_path, timeout=15)) as db:
+                row = db.execute('SELECT id FROM anime_work WHERE bgm_id=?', (event['payload']['bgmId'],)).fetchone()
+            result = audit(db_path, config, anime_ids=[int(row[0])], throttle=throttle,
+                           verify_hashes=False) if row else {'updated': 0}
+            done = result['updated'] == 1
+        except (OSError, ValueError, sqlite3.Error):
+            done = False
+        store.settle(event['event_key'], event['revision'], retry=not done)
+        completed += int(done)
+    return completed
 
 
 def main() -> int:

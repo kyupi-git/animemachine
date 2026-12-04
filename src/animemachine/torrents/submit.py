@@ -14,11 +14,14 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+import httpx
 
 
 HASH_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 from ..config.loader import load_config
+from ..integrations.qbt_runtime import TaskPageTooLarge, iter_tasks
 from ..network import transport
+from ..storage.sleep import download_library_access
 from .metainfo import read_torrent_file
 
 PROJECT_ROOT=Path(__file__).resolve().parents[3]
@@ -52,6 +55,8 @@ def validate(plan: dict) -> list[str]:
         errors.append("qbtEndpoint must match current config")
     if plan.get("qbtLibraryRoot") != QBT_ROOT:
         errors.append(f"qbtLibraryRoot must be {QBT_ROOT}")
+    if "libraryRoot" in plan and plan["libraryRoot"] != str(CONFIG["deployment"]["libraryUncRoot"]).strip():
+        errors.append("libraryRoot must match current config")
     if not plan.get("jobs"):
         errors.append("plan must contain at least one job")
     seen_hashes = set()
@@ -151,12 +156,17 @@ def encode_multipart(fields: dict[str, str], file_path: Path) -> tuple[bytes, st
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
+class SubmissionError(RuntimeError):
+    """A classified failure safe to report without an endpoint or payload."""
+
+
 class Client:
-    def __init__(self, endpoint: str, api_key: str | None, allow_bypass: bool):
+    def __init__(self, endpoint: str, api_key: str | None, allow_bypass: bool, *, timeout: float = 60):
         if not api_key and not allow_bypass:
-            raise RuntimeError("API key is absent; --allow-auth-bypass is required for trusted-network access")
+            raise SubmissionError("qbittorrent_not_configured")
         self.endpoint = endpoint.rstrip("/")
         self.api_key = api_key
+        self.timeout = timeout
 
     def request(self, route: str, fields: dict[str, str] | None = None, *, method="POST", multipart=None) -> str:
         url = f"{self.endpoint}/api/v2/{route}"
@@ -175,17 +185,26 @@ class Client:
             body = urllib.parse.urlencode(fields or {}).encode()
             headers["Content-Type"] = "application/x-www-form-urlencoded"
         try:
-            response = transport.request(method, url, headers=headers, content=body, timeout=60,
+            response = transport.request(method, url, headers=headers, content=body, timeout=self.timeout,
                                          max_bytes=16 * 1024 * 1024, allow_credentials=True)
             return response.text
-        except Exception as exc:
-            response = getattr(exc, "response", None)
-            detail = (getattr(response, "text", "") or "")[:500]
-            status = getattr(response, "status_code", "transport")
-            raise RuntimeError(f"qBittorrent {route} returned {status}: {detail}") from exc
+        except httpx.HTTPStatusError as exc:
+            code = "qbittorrent_auth_failed" if exc.response.status_code in (401, 403) else "qbittorrent_request_failed"
+            raise SubmissionError(code) from exc
+        except httpx.TimeoutException as exc:
+            raise SubmissionError("qbittorrent_timeout") from exc
+        except (httpx.RequestError, OSError) as exc:
+            raise SubmissionError("qbittorrent_unreachable") from exc
+        except ValueError as exc:
+            if route == "torrents/info" and fields and "limit" in fields and str(exc) == "response exceeds configured limit":
+                raise TaskPageTooLarge from exc
+            raise SubmissionError("qbittorrent_response_unreadable") from exc
 
     def get_json(self, route: str, fields: dict[str, str] | None = None):
-        return json.loads(self.request(route, fields, method="GET"))
+        try:
+            return json.loads(self.request(route, fields, method="GET"))
+        except json.JSONDecodeError as exc:
+            raise SubmissionError("qbittorrent_response_unreadable") from exc
 
     def post(self, route: str, fields: dict[str, str] | None = None) -> str:
         return self.request(route, fields)
@@ -193,6 +212,46 @@ class Client:
 
 def norm_path(value: str) -> str:
     return value.rstrip("/") or "/"
+
+
+def verify_library_mapping(client: Client, library_root: str, qbt_root: str, *, api_version: str | None = None) -> None:
+    """Compare what each process can see without writing a probe to the library."""
+    from ..storage.sleep import require_awake, StorageSleepingError
+
+    version = api_version if api_version is not None else client.request("app/webapiVersion", method="GET").strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version.strip())
+    if not match:
+        raise SubmissionError("qbittorrent_response_unreadable")
+    if tuple(map(int, match.groups())) < (2, 15, 2):
+        return  # Earlier Web APIs cannot list directories. Verify delivery locally.
+    for _ in range(2):
+        try:
+            require_awake(library_root)
+        except StorageSleepingError as exc:
+            raise SubmissionError("local_library_sleeping") from exc
+        try:
+            remote = client.get_json("app/getDirectoryContent", {
+                "dirPath": qbt_root, "withMetadata": "true", "mode": "all",
+            })
+        except SubmissionError as exc:
+            if isinstance(exc.__cause__, httpx.HTTPStatusError) and exc.__cause__.response.status_code in {400, 404}:
+                raise SubmissionError("qbittorrent_library_path_unavailable") from exc
+            raise
+        if not isinstance(remote, list) or any(not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                                               or item.get("type") not in {"dir", "file"} for item in remote):
+            raise SubmissionError("qbittorrent_response_unreadable")
+        remote_dirs = {item["name"] for item in remote if item["type"] == "dir" and not item["name"].startswith(".")}
+        try:
+            require_awake(library_root)
+            with os.scandir(library_root) as entries:
+                local_dirs = {entry.name for entry in entries if not entry.name.startswith(".") and entry.is_dir()}
+        except StorageSleepingError as exc:
+            raise SubmissionError("local_library_sleeping") from exc
+        except OSError as exc:
+            raise SubmissionError("qbittorrent_library_path_unavailable") from exc
+        if local_dirs == remote_dirs:
+            return
+    raise SubmissionError("qbittorrent_library_path_mismatch")
 
 
 def get_exact_job(client: Client, info_hash: str):
@@ -205,6 +264,14 @@ def get_exact_job(client: Client, info_hash: str):
 
 def is_stopped(state: str) -> bool:
     return state.lower().startswith(("stopped", "paused"))
+
+
+def control_action(client: Client, action: str) -> str:
+    version = client.request("app/version", method="GET").strip().lstrip("v")
+    match = re.match(r"(\d+)\.", version)
+    if not match:
+        raise SubmissionError("qbittorrent_request_failed")
+    return {"stop": "pause", "start": "resume"}[action] if int(match[1]) < 5 else action
 
 
 def wait_for_job(client: Client, info_hash: str, timeout=60):
@@ -383,7 +450,7 @@ def add_one(client: Client, job: dict) -> dict:
     try:
         current = wait_for_job(client, info_hash)
         if not is_stopped(str(current.get("state", ""))):
-            client.post("torrents/stop", {"hashes": info_hash})
+            client.post("torrents/" + control_action(client, "stop"), {"hashes": info_hash})
             deadline = time.monotonic() + 60
             while time.monotonic() < deadline:
                 current = get_exact_job(client, info_hash)
@@ -467,19 +534,32 @@ def apply_plan(plan: dict, client: Client) -> dict:
         raise RuntimeError("live submission requires approved=true")
     live_errors = validate_live_library(plan)
     if live_errors:
-        raise RuntimeError("library preflight failed: " + "; ".join(live_errors))
+        code = "local_library_sleeping" if any("local_library_sleeping" in error for error in live_errors) else "download_plan_stale"
+        raise SubmissionError(code)
     version = client.request("app/version", method="GET").strip()
     api_version = client.request("app/webapiVersion", method="GET").strip()
-    existing = client.get_json("torrents/info")
-    existing_by_hash = {str(item.get("hash", "")).lower(): item for item in existing}
-    existing_hashes = set(existing_by_hash)
-    path_owners = {}
-    for item in existing:
-        path_owners.setdefault(norm_path(str(item.get("save_path", ""))), set()).add(str(item.get("hash", "")).lower())
+    verify_library_mapping(client, plan.get("libraryRoot", CONFIG["deployment"]["libraryUncRoot"]),
+                           plan["qbtLibraryRoot"], api_version=api_version)
+    planned_hashes = {job["infoHash"] for job in plan["jobs"]}
+    planned_paths = {norm_path(job["savePath"]) for job in plan["jobs"]}
+    existing_by_hash = {}
+    path_owners: dict[str, set[str]] = {}
+    try:
+        for item in iter_tasks(lambda fields: client.get_json("torrents/info", fields)):
+            identity = str(item["hash"]).lower()
+            save_path = norm_path(str(item.get("save_path", "")))
+            if identity in planned_hashes:
+                existing_by_hash[identity] = item
+            if save_path in planned_paths:
+                path_owners.setdefault(save_path, set()).add(identity)
+    except RuntimeError as exc:
+        if str(exc) in {"qbittorrent_invalid_task_list", "qbittorrent_response_unreadable"}:
+            raise SubmissionError(str(exc)) from exc
+        raise
     conflicts = []
     for job in plan["jobs"]:
         operation = job.get("operation", "create")
-        hash_exists = job["infoHash"] in existing_hashes
+        hash_exists = job["infoHash"] in existing_by_hash
         if operation == "create" and hash_exists:
             current = existing_by_hash[job["infoHash"]]
             if current.get("category") == CATEGORY:
@@ -492,7 +572,7 @@ def apply_plan(plan: dict, client: Client) -> dict:
         if owners and ((operation == "create" and not job.get("_preExisting")) or owners != {job["infoHash"]}):
             conflicts.append(f"existing savePath {job['savePath']}")
     if conflicts:
-        raise RuntimeError("batch preflight conflict: " + "; ".join(conflicts))
+        raise SubmissionError("qbittorrent_task_conflict")
     ensure_category_and_tags(client, plan)
     results = []
     try:
@@ -505,9 +585,9 @@ def apply_plan(plan: dict, client: Client) -> dict:
         # Preserve batch atomicity without touching pre-existing tasks or data.
         for result in reversed(results):
             info_hash = str(result["infoHash"]).lower()
-            if result.get("_extensionBefore") and info_hash in existing_hashes:
+            if result.get("_extensionBefore") and info_hash in existing_by_hash:
                 restore_extension(client, info_hash, result["_extensionBefore"])
-            elif info_hash not in existing_hashes and get_exact_job(client, info_hash):
+            elif info_hash not in existing_by_hash and get_exact_job(client, info_hash):
                 client.post("torrents/delete", {"hashes": info_hash, "deleteFiles": "false"})
         raise
     for result in results:
@@ -535,6 +615,7 @@ def main() -> int:
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--verify-existing", action="store_true")
     parser.add_argument("--allow-auth-bypass", action="store_true")
+    parser.add_argument("--wake-library-once", action="store_true")
     parser.add_argument("--audit-output", type=Path)
     args = parser.parse_args()
     if args.apply and args.verify_existing:
@@ -549,8 +630,13 @@ def main() -> int:
     if args.apply or args.verify_existing:
         if not args.audit_output:
             raise RuntimeError("--audit-output is required for live verification")
-        client = Client(plan["qbtEndpoint"], os.environ.get("ANM_QBT_API_KEY"), args.allow_auth_bypass)
-        audit = apply_plan(plan, client) if args.apply else verify_existing_plan(plan, client)
+        try:
+            client = Client(plan["qbtEndpoint"], os.environ.get("ANM_QBT_API_KEY"), args.allow_auth_bypass)
+            with download_library_access(CONFIG, wake=args.apply and args.wake_library_once):
+                audit = apply_plan(plan, client) if args.apply else verify_existing_plan(plan, client)
+        except SubmissionError as exc:
+            print(str(exc), file=sys.stderr)
+            return 3
         args.audit_output.parent.mkdir(parents=True, exist_ok=True)
         args.audit_output.write_text(json.dumps(audit, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         print(json.dumps({"applied": args.apply, "verifiedExisting": args.verify_existing, "audit": str(args.audit_output), "hashes": [r["infoHash"] for r in audit["results"]]}, ensure_ascii=False))

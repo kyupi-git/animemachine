@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import unittest
+import tempfile
+import os
+from pathlib import Path
 from unittest import mock
 
 import httpx
@@ -9,6 +12,18 @@ from animemachine.torrents import collector
 
 
 class TorrentCollectorNetworkTests(unittest.TestCase):
+    def test_mirror_health_uses_collector_writable_state_not_read_only_catalog(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);unavailable=root/'read-only-data';unavailable.write_bytes(b'not a writable state directory')
+            with mock.patch.dict(os.environ,{'ANM_STATE_DIR':str(unavailable)}), \
+                    mock.patch.object(collector,'STATE',root/'collector'), \
+                    mock.patch.object(collector.network_hedging,'first_valid',return_value=((b'mikan /Home/','text/html'),None,'https://mikanani.me/Home/Classic')) as request:
+                result=collector.http_request_once('https://mikanani.me/Home/Classic')
+            self.assertEqual(b'mikan /Home/',result[0])
+            self.assertEqual(root/'collector/network-health.sqlite3',request.call_args.kwargs['health'].path)
+            self.assertTrue((root/'collector/network-health.sqlite3').is_file())
+            self.assertEqual(b'not a writable state directory',unavailable.read_bytes())
+
     def test_dmhy_download_uses_actual_host_and_path(self) -> None:
         url = "https://dl.dmhy.org/2026/example.torrent?download=1"
         with mock.patch.object(collector, "get_text", return_value=(f'<a href="{url}">Torrent</a>', "")):

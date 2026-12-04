@@ -7,7 +7,7 @@ import stat
 from pathlib import Path
 from typing import Any, BinaryIO, Iterable, Iterator
 
-from .sleep import require_awake, sleeping_path
+from .sleep import require_awake, blocked_path
 
 
 class PathAuthorizationError(ValueError):
@@ -48,11 +48,11 @@ def is_within(path: Path | str, root: Path | str) -> bool:
 
 
 def authorize_existing(path: Path | str, roots: Iterable[Path | str], *, config: dict[str, Any] | None = None) -> Path:
-    if sleeping_path(path, config):
+    if blocked_path(path, config):
         raise PathAuthorizationError("local_library_sleeping")
     candidate = canonical_existing(path)
     for root in roots:
-        if sleeping_path(root, config):
+        if blocked_path(root, config):
             continue
         try:
             boundary = canonical_existing(root)
@@ -74,6 +74,7 @@ def _same_file(left: os.stat_result, right: os.stat_result) -> bool:
 
 def walk_files(root: Path, *, config: dict[str, Any] | None = None) -> Iterator[Path]:
     """Walk without following links and recheck quiet hours before each directory."""
+    require_awake(root,config)
     boundary = canonical_existing(root)
     pending = [boundary]
     while pending:

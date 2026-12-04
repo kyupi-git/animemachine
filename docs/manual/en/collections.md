@@ -16,7 +16,7 @@ For an established collection, start with the read-only connection. Check identi
 
 1. Open **Settings → Connections**.
 2. Enable **Map external read-only library** and enter a media folder accessible to the app.
-3. Save and let the background inventory complete.
+3. Save to start scanning in the background. Titles are playable as soon as their files are matched.
 4. Search for one of its titles, open details, and check playback sources and episodes.
 
 ![Existing media: recognized sources and episodes](../../images/manual/collection-detail.en.png)
@@ -56,7 +56,7 @@ On Windows, enter `C:\Anime` or `\\NAS\Anime` directly. Network shares must be a
 
 ## Files are missing from the page
 
-During the initial scan, Playback shows inventory preparation. If files remain missing afterward, check the folder, mount, and readable status in **Settings → Connections**, then review title and episode naming. Quiet hours and temporary disconnections retain the existing inventory; access resumes when the folder is available.
+During the initial scan, recognized titles become available in Playback while the remaining files are prepared in the background. If files remain missing afterward, check the folder, mount, and readable status in **Settings → Connections**, then review title and episode naming. Quiet hours and temporary disconnections retain the existing inventory; scanning resumes when the folder is available.
 
 ## Explore series relationships
 

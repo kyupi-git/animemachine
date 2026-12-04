@@ -10,6 +10,16 @@ from animemachine.torrents import content_policy
 
 
 class ContentPolicyTests(unittest.TestCase):
+    def test_zero_upstream_flag_does_not_override_explicit_adult_tags(self):
+        with contextlib.closing(sqlite3.connect(':memory:')) as db:
+            db.execute('CREATE TABLE anime_work(id INTEGER,is_nsfw INTEGER)')
+            db.execute('CREATE TABLE anime_tag(anime_id INTEGER,tag TEXT)')
+            db.executemany('INSERT INTO anime_work VALUES(?,?)', [(1,0),(2,0),(3,1),(4,0)])
+            db.executemany('INSERT INTO anime_tag VALUES(?,?)', [(1,' NSFW '),(2,'Ｒ１８'),(4,'青年')])
+            self.assertEqual({1,2,3}, content_policy.excluded_ids(db))
+            for identity in range(1,5):
+                self.assertEqual(identity != 4, content_policy.blocked(db,identity))
+
     def test_explicit_flags_and_release_markers_avoid_title_false_positives(self):
         with contextlib.closing(sqlite3.connect(':memory:')) as db:
             db.execute('CREATE TABLE anime_work(id INTEGER,is_nsfw INTEGER)')

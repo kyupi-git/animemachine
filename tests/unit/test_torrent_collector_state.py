@@ -40,6 +40,19 @@ class TorrentCollectorStateTest(unittest.TestCase):
     def make_state(self, attempts=3):
         return CollectorState(self.db_path, self.out, quarantine_dir=self.quarantine, max_retry_attempts=attempts)
 
+    def test_incremental_poll_wait_survives_restart_and_clock_changes(self):
+        state=self.make_state()
+        self.assertTrue(state.incremental_due(3000,now=100000))
+        state.finish_incremental(now=100000)
+        state.close()
+        state=self.make_state()
+        try:
+            self.assertFalse(state.incremental_due(3000,now=102999))
+            self.assertTrue(state.incremental_due(3000,now=103000))
+            self.assertTrue(state.incremental_due(3000,now=100000-86400))
+        finally:
+            state.close()
+
     def test_migrates_real_legacy_tables_without_data_loss(self) -> None:
         self.db_path.parent.mkdir(parents=True)
         db = sqlite3.connect(self.db_path)

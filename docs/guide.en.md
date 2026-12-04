@@ -135,7 +135,7 @@ Choose a subtitle group in the subscription window, then click **Enable subscrip
 
 ![Add a subscription: select a release group and confirm](images/subscribe-release.en.png)
 
-Releases excluded by your language, subgroup, or quality preferences show the reason. To use one, select it in title details, click **Subscribe anyway / Download anyway**, then review and submit the task preview. The radar subscription window also offers **Subscribe anyway**. This applies only to your current selection and does not change your settings.
+Releases outside your language, group, or quality preferences show the reason. To use one, select it, click the subscribe or send button, and confirm your choice. The radar subscription window also offers **Subscribe anyway**.
 
 Films with a BD release this season also appear in the radar, with the BD date below the premiere date. When no explicit BD date is available, the search also checks films that premiered within the past year. Their earliest resource publication reported by Ani-RSS determines the season and appears as a “Release” date.
 
@@ -146,6 +146,8 @@ Open the Subscribed or Paused menu to pause, resume, or unsubscribe. Unsubscribi
 The radar’s **Watched episode** column shows your last played episode. Click its number or dash to edit it. Pale green marks new episodes to watch for subscribed titles only; it clears when the latest episode is confirmed finished. Opening details does not clear it.
 
 Choose **Hide title** from a title’s subscription menu to remove it from this account’s radar, title lists, and newly generated Continue watching playlists. Subscriptions and downloads continue. Open **Hidden titles** at the top of the radar to search and restore titles; the home page’s title search can also find them.
+
+For long-running TV series, click **Enable long-running** at the top of Release radar and open the **Long-running** tab. In title details, choose a range or jump to an episode number. You can also set a playback range in the catch-up list.
 
 ### Continue watching
 
@@ -169,7 +171,7 @@ If automatic copying is blocked, a dialog shows the full command selected. Press
 
 ### Fill gaps and download
 
-After connecting qBittorrent, click **Search Torrents** in title details. When the search finishes, the view moves to the release choices. Select one and click **Preview download plan**, then check the files and save location before submitting. Releases with an unconfirmed title match show an explanation and cannot be submitted yet.
+After connecting qBittorrent, select **Search Torrents** in title details. Verified local and cached releases appear first, followed by online results. Choose a release and select **Send to qBittorrent**, then select **Start download** under **Download tasks**. To add your own `.torrent`, select **Upload torrent**, check the matched title, and send it. Use **Task preview** at the bottom to review several titles together.
 
 **Ani-RSS subscriptions** and **Torrent downloads** have separate sections. Torrents start collapsed and expand after a search. Each subtitle group has a dropdown for platform, subtitles and quality, such as Baha / CR, simplified / traditional Chinese and 1080p / 720p. Choose a version, select the release, then confirm. Ani-RSS uses only that group and version for future releases; changing versions keeps existing files, the save directory and progress.
 
@@ -182,7 +184,7 @@ Ongoing series are checked for the correct season and consecutive episodes, at m
 1. Find a title and check candidate releases and existing files in its details.
 2. Select the works to collect, generate a plan, and review the files and destination folders.
 3. Confirm the plan. Tasks are added to qBittorrent in a **stopped state**.
-4. Open qBittorrent and start those tasks. AnimeMachine updates your collection status after downloads finish.
+4. After submitting the plan, select the tasks and choose **Start selected downloads**. AnimeMachine updates your collection status after downloads finish.
 
 Plans compare releases with existing files and select content to fill gaps. Adjust your preferences under **Settings → Resource priority / Release groups**.
 
@@ -192,9 +194,9 @@ After a single-episode or single-volume task finishes, **Settings → Subscripti
 
 After connecting a writable library and saving the settings, click **Folders** in Release radar to create placeholder folders for subscribed titles. Existing folders are reused; repeating the operation skips folders already created.
 
-The same action is available under **Settings → General → Library**, alongside **Verify all local resources**. Both run in the background and show progress and results. Completeness is assessed against the files currently present.
+The same action is available under **Settings → General → Library**, alongside **Scan existing collection**. Both run in the background and show progress and results. Completeness is assessed against the files currently present.
 
-Under **Settings → General → Preview folder changes**, review naming, Japanese edition titles, and companion shorts for registered folders, then download the results. The preview only reads existing folders.
+Under **Settings → General → Organize folders**, select suggestions or browse folders and files, preview the changes, then apply them. Move or merge folders, or place files from different titles in their matching folders. Choose **Keep originals and copy** to copy instead. **Organization history** lets you reopen interrupted operations or undo completed changes.
 
 ### Set local library quiet hours
 
@@ -202,7 +204,7 @@ Storage checks are read-only. Write permissions are confirmed by actual operatio
 
 In **Settings → Connections → Local library**, enable daily quiet hours, enter start and end times, and save. Times follow the host device and can cross midnight, such as 23:00 to 08:00.
 
-Local library probes, scans, verification, playback, and writes pause while existing records remain visible. Access resumes after quiet hours. Ani-RSS and external libraries at other paths continue running. Other applications or libraries on the same disk may still wake it.
+Local library probes, scans, verification, new playback, and writes pause while existing records remain visible. The current episode can finish, with a waiting status shown in Settings. Access resumes after quiet hours. Ani-RSS and external libraries at other paths continue running. Other applications or libraries on the same disk may still wake it.
 
 Keep configuration, databases, and logs on another disk as well, so the media disk can remain idle during quiet hours.
 
@@ -287,7 +289,7 @@ On Windows, enter a path such as `D:\Anime` or `\\nas\Anime`. On Linux / macOS, 
 
 Local videos become playable after the background scan, without renaming existing folders. Ordinary and nested folders are matched using titles and aliases. When several DVD, BD, or release-group editions are available, choose an **Edition** in the title details, then select the starting episode.
 
-Configure local library quiet hours in **Settings → Connections**, using the displayed server time. AnimeMachine leaves that library untouched during quiet hours; Ani-RSS and external libraries at other paths continue to work.
+Configure local library quiet hours in **Settings → Connections**, using the displayed server time. AnimeMachine pauses new access during quiet hours while allowing the current episode to finish; Ani-RSS and external libraries at other paths continue to work.
 
 In **Settings → History**, search folder creation, file moves, renames, and removals by path, and restore reversible operations. In **Settings → Logs**, filter warnings and errors, then expand technical details when needed.
 
@@ -322,13 +324,13 @@ To restore, put these files back in their corresponding locations and start with
 
 In 0.5.1 and later, open **Settings → Updates → Upload offline update**, select the `.anm-update.zip` for your installation, and confirm. Uploading, verification, and installation take place locally. Settings, catalog data, and viewing history are retained.
 
-For Docker 0.5.0 or earlier, first import the offline image:
+Upgrading a Docker installation from 0.5.x to 0.6.0 requires replacing the image to update the runtime. Pull it online, or get the matching offline image from Releases. This example uses Intel/AMD:
 
 ```sh
-docker load -i AnimeMachine-0.5.2-docker-linux-amd64.tar.gz
+docker load -i AnimeMachine-0.6.0-docker-linux-amd64.tar.gz
 ```
 
-In the original deployment folder, change the AnimeMachine and Torrent Collector image fields (if present) in `compose.yaml` to `animemachine:0.5.2`. Keep mounts and other service settings, then run:
+In the original deployment folder, change the AnimeMachine and Torrent Collector image fields (if present) in `compose.yaml` to `animemachine:0.6.0`. Keep mounts and other service settings, then run:
 
 ```sh
 docker compose up -d --pull never
@@ -350,7 +352,7 @@ For Windows, you can also extract the release into a new folder, copy `config.js
 | Existing anime is missing | Check that AnimeMachine's host can read the media folder. In Docker, check the mount and the corresponding container path, such as `/External`. |
 | Episode counts or subscriptions are stale | Test the Ani-RSS connection, click **Sync** in Release radar, and check that subscription in Ani-RSS. |
 | Not enough reserved disk space | Check the minimum free space in Settings → General → Automation and capacity, then check the disk’s available space. |
-| qBittorrent tasks have not started | Check that the plan was submitted, then start its stopped tasks in qBittorrent. |
+| qBittorrent tasks have not started | In title details, check **Download tasks** and select **Start download**. If the task is waiting for peers, qBittorrent is looking for a seeder. |
 | The player did not open | Install the player and allow your browser to open external apps. You can also copy the playlist and open it in the player. |
 | Playback fails on a phone or another computer | Set an address reachable from that device under External player handoff, and check that it can open AnimeMachine. |
 | The port is already in use | Choose another port using the [port settings](reference.en.md#ports), then restart. |

@@ -144,6 +144,8 @@ class FakeAniRss(BaseHTTPRequestHandler):
 class AniRssTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True); self.db_path = Path(self.tmp.name) / "catalog.sqlite3"
+        state=mock.patch.dict(os.environ,{'ANM_STATE_DIR':str(Path(self.tmp.name)/'state')})
+        state.start(); self.addCleanup(state.stop)
         with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.executescript("""
               CREATE TABLE anime_work(id INTEGER PRIMARY KEY,bgm_id INTEGER,title_ja TEXT,title_zh_hans TEXT,title_en TEXT,start_month TEXT,episode_count INTEGER);
@@ -518,7 +520,12 @@ class AniRssTest(unittest.TestCase):
             db.execute("UPDATE ani_rss_release_state SET current_episode=15,last_episode_update_at=NULL")
         with mock.patch.object(ani_rss, "_client", side_effect=AssertionError("must use cache")):
             repaired = ani_rss.reconcile_cached_resources(self.db_path)
-            repeated = ani_rss.reconcile_cached_resources(self.db_path)
+            with mock.patch.object(ani_rss.background.Store, 'observe', side_effect=AssertionError('old clock replayed')):
+                repeated = ani_rss.reconcile_cached_resources(self.db_path)
+            paused = ani_rss.reconcile_cached_resources(self.db_path, can_continue=lambda: False)
+            self.assertFalse(paused['complete'])
+            resumed = ani_rss.reconcile_cached_resources(self.db_path)
+            self.assertTrue(resumed['complete'])
         self.assertEqual(1, repaired["updated"])
         self.assertEqual(0, repeated["updated"])
         with contextlib.closing(sqlite3.connect(self.db_path)) as db:
@@ -611,8 +618,10 @@ class AniRssTest(unittest.TestCase):
         self.assertFalse(ani_rss.resources(self.db_path, 1, self.config)[0]['eligible'])
         with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("UPDATE ani_rss_resource SET expires_at='2000-01-01'")
-        with self.assertRaisesRegex(ValueError, 'expired'):
-            ani_rss.subscribe(self.db_path, row['resourceId'], self.config, policy_override=True)
+        self.assertEqual(1,len(ani_rss.resources(self.db_path,1,self.config)))
+        ani_rss.subscribe(self.db_path, row['resourceId'], self.config, policy_override=True)
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertGreater(db.execute('SELECT expires_at FROM ani_rss_resource').fetchone()[0],ani_rss.utcnow())
 
     def test_ambiguous_sequel_chain_does_not_guess_an_episode_offset(self):
         self._sequel_evidence()
@@ -817,8 +826,8 @@ class AniRssTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db_path)) as db:
             success = dt.datetime.fromisoformat(db.execute(
                 "SELECT last_success_at FROM ani_rss_state WHERE singleton=1").fetchone()[0])
-        self.assertFalse(ani_rss.sync_due(self.db_path, self.config, now=success + dt.timedelta(minutes=29)))
-        self.assertTrue(ani_rss.sync_due(self.db_path, self.config, now=success + dt.timedelta(minutes=30)))
+        self.assertFalse(ani_rss.sync_due(self.db_path, self.config, now=success + dt.timedelta(minutes=4)))
+        self.assertTrue(ani_rss.sync_due(self.db_path, self.config, now=success + dt.timedelta(minutes=5)))
 
         FakeAniRss.media["/remote/Work E03.mkv"] = b"3" * 16
         FakeAniRss.subscriptions[0]["currentEpisodeNumber"] = 3
@@ -973,8 +982,22 @@ class AniRssTest(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.db_path)) as db:
             attempt = dt.datetime.fromisoformat(db.execute(
                 "SELECT last_attempt_at FROM ani_rss_state WHERE singleton=1").fetchone()[0])
-        self.assertFalse(ani_rss.sync_due(self.db_path, self.config, now=attempt + dt.timedelta(minutes=4)))
-        self.assertTrue(ani_rss.sync_due(self.db_path, self.config, now=attempt + dt.timedelta(minutes=5)))
+        self.assertFalse(ani_rss.sync_due(self.db_path, self.config, now=attempt + dt.timedelta(seconds=59)))
+        self.assertTrue(ani_rss.sync_due(self.db_path, self.config, now=attempt + dt.timedelta(minutes=1)))
+
+    def test_connection_retries_back_off_persistently_then_reset_after_recovery(self):
+        for failures,seconds in enumerate((60,300,900,3600,3600),1):
+            with mock.patch.object(ani_rss.Client,'call',side_effect=OSError('component still starting')):
+                self.assertEqual('error',ani_rss.sync(self.db_path,self.config)['state'])
+            with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+                stamp,count=db.execute('SELECT last_attempt_at,consecutive_failures FROM ani_rss_state').fetchone()
+            self.assertEqual(failures,count)
+            attempt=dt.datetime.fromisoformat(stamp)
+            self.assertFalse(ani_rss.sync_due(self.db_path,self.config,now=attempt+dt.timedelta(seconds=seconds-1)))
+            self.assertTrue(ani_rss.sync_due(self.db_path,self.config,now=attempt+dt.timedelta(seconds=seconds)))
+        self.assertTrue(ani_rss.sync(self.db_path,self.config)['snapshotComplete'])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(0,db.execute('SELECT consecutive_failures FROM ani_rss_state').fetchone()[0])
 
     def test_background_sync_can_defer_media_for_explicit_user_activity(self):
         FakeAniRss.subscriptions = [{
@@ -1767,7 +1790,7 @@ class AniRssTest(unittest.TestCase):
             ani_rss.migrate(db)
             endpoint = self.config["components"]["aniRss"]["endpoint"]
             fingerprint = ani_rss._credential_fingerprint("secret-test", endpoint)
-            db.execute("""INSERT INTO ani_rss_state VALUES(1,?,?,?,?,'prefer',?,?,NULL,1,?)
+            db.execute("""INSERT INTO ani_rss_state VALUES(1,?,?,?,?,'prefer',?,?,NULL,1,?,0)
                 ON CONFLICT(singleton) DO UPDATE SET endpoint=excluded.endpoint,configured_mode=excluded.configured_mode,
                 connection_state='ready',effective_mode='prefer',last_attempt_at=excluded.last_attempt_at,
                 last_success_at=excluded.last_success_at,last_error=NULL,credential_fingerprint=excluded.credential_fingerprint""",
@@ -1810,6 +1833,7 @@ class AniRssTest(unittest.TestCase):
         }, self.config)
         self.assertEqual([], local["animeIds"])
         self.assertEqual(resource["resourceId"], remote[0]["resourceId"])
+        self.assertEqual(1, remote[0]["requestedAnimeId"])
         plan = ani_rss.attach_plan(self.db_path, None, {"animeIds": [1]}, remote)
         self.assertEqual(1, plan["taskCount"])
         self.assertEqual("ani-rss", plan["aniRssJobs"][0]["provider"])
@@ -1824,6 +1848,7 @@ class AniRssTest(unittest.TestCase):
         }, self.config)
         self.assertEqual([], local["animeIds"])
         self.assertEqual(1, len(remote))
+        self.assertEqual(1, remote[0]["requestedAnimeId"])
         self.assertEqual([], local["_skippedWorks"])
         local, remote = ani_rss.partition_plan(self.db_path, {
             "animeIds": [1], "routingMode": "torrent",
@@ -1847,7 +1872,21 @@ class AniRssTest(unittest.TestCase):
         self.assertEqual([], local["animeIds"])
         self.assertEqual(1, len(local["_skippedWorks"]))
 
-    def test_background_search_window_and_refresh_due_are_rolling_24_months(self):
+    def test_known_film_release_survives_discovery_age_until_release_window_ends(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            ani_rss.migrate(db)
+            db.execute("ALTER TABLE anime_work ADD COLUMN media_code TEXT DEFAULT 'movie'")
+            db.execute("UPDATE anime_work SET start_month='2023-01'")
+            db.execute('CREATE TABLE anime_release_event(anime_id INTEGER,event_type TEXT,release_date TEXT)')
+            db.execute("INSERT INTO anime_release_event VALUES(1,'bd','2026-02-01')")
+        during=dt.datetime(2026,2,2,tzinfo=dt.timezone.utc)
+        self.assertIn(1,ani_rss.automatic_search_ids(self.db_path,today=during.date()))
+        self.assertTrue(ani_rss.background_search_due(self.db_path,1,self.config,now=during))
+        expired=dt.datetime(2026,2,10,tzinfo=dt.timezone.utc)
+        self.assertNotIn(1,ani_rss.automatic_search_ids(self.db_path,today=expired.date()))
+        self.assertFalse(ani_rss.background_search_due(self.db_path,1,self.config,now=expired))
+
+    def test_background_candidate_age_and_persistent_first_episode_cadence(self):
         today = dt.date(2026, 9, 3)
         self.assertTrue(ani_rss.automatic_search_eligible("2024-10", today=today))
         self.assertTrue(ani_rss.automatic_search_eligible("2026-09", today=today))
@@ -1863,7 +1902,7 @@ class AniRssTest(unittest.TestCase):
             db.execute("INSERT OR REPLACE INTO ani_rss_search_state VALUES(?,?,?,?,?)",
                        (1, (now - dt.timedelta(minutes=10)).isoformat(), now.isoformat(), 1, None))
         self.assertFalse(ani_rss.background_search_due(self.db_path, 1, self.config, now=now))
-        later = now + dt.timedelta(minutes=21)
+        later = now + dt.timedelta(hours=12)
         self.assertTrue(ani_rss.background_search_due(self.db_path, 1, self.config, now=later))
         with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("UPDATE ani_rss_search_state SET last_attempt_at=? WHERE anime_id=1",
@@ -1899,6 +1938,14 @@ class AniRssTest(unittest.TestCase):
             handler.log_message(stub, "code %d, message %s", 502, "Ani-RSS media unavailable")
         emitted.assert_not_called()
 
+        for route in ('media', 'playlist', 'item', 'started'):
+            stub.path = f'/api/playback/{route}/private-playback-token/episode.mkv'
+            with self.subTest(route=route), mock.patch('builtins.print') as emitted:
+                handler.log_message(stub, '"%s" %s %s', f'POST {stub.path} HTTP/1.1', 400, '-')
+                value = emitted.call_args.args[0]
+                self.assertNotIn('private-playback-token', value)
+                self.assertIn('[redacted]', value)
+
     def test_periodic_resource_refresh_starts_after_first_healthy_sync(self):
         # Before the first successful connection the optional resource pass is
         # a no-op; once sync establishes ready state it runs without requiring
@@ -1926,6 +1973,16 @@ class AniRssTest(unittest.TestCase):
         self.assertEqual(0, result["refreshed"])
         self.assertEqual(0, result["failed"])
 
+    def test_yielding_to_foreground_is_not_a_network_failure(self):
+        from animemachine import background
+
+        self.assertTrue(ani_rss.sync(self.db_path, self.config)["snapshotComplete"])
+        with mock.patch.object(ani_rss, "background_search_due", return_value=True), \
+                mock.patch.object(ani_rss, "search", side_effect=background.SearchDeferred):
+            result = ani_rss.refresh_background_resources(self.db_path, self.config)
+        self.assertTrue(result["started"])
+        self.assertEqual((0, 0), (result["refreshed"], result["failed"]))
+
     def test_background_resource_scan_lease_skips_overlapping_pass(self):
         with ani_rss.background_resource_scan_lease() as first:
             self.assertTrue(first)
@@ -1941,7 +1998,7 @@ class AniRssTest(unittest.TestCase):
             with ani_rss.background_resource_scan_lease() as acquired:
                 self.assertFalse(acquired)
             calls.append('intent')
-        def search(*_args):
+        def search(*_args, **_kwargs):
             calls.append('ordinary')
             return {}
         with mock.patch.object(ani_rss, 'automatic_search_ids', return_value=[1, 1]), \

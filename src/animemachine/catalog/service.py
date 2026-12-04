@@ -8,6 +8,7 @@ import calendar
 import concurrent.futures
 import contextlib
 import datetime as dt
+from functools import lru_cache
 import hashlib
 import ipaddress
 import io
@@ -42,14 +43,18 @@ from ..config.policy import ConfigStore, NON_GROUPING_RELATIONS, STRICT_SERIES_R
 from ..config import credentials as credential_store
 from ..config.runtime import override_values
 from ..torrents import runtime as runtime_catalog
+from ..torrents import download_tasks
 from ..integrations import qbt_runtime, connectivity, playback, subtitle_service, ani_rss, viewing, catchup, managed_network, follows
 from . import archive_update, relation_graph, metadata_repair, cover_pack, entity_names, bootstrap as catalog_bootstrap
 from ..integrations import browser_launch
 from animemachine.integrations.season_search import SeasonSearch
 from .image_fetcher import ImageFetcher
 from ..library import audit as library_audit, external as external_library, history as library_history, layout as library_layout, placeholders as library_placeholders
+from ..library import correction_batch, review as library_review
 from ..library import preview as library_preview
 from ..library import corrections as media_corrections
+from ..library import migration as library_migration
+from ..library import edition_review
 from ..network import (connectivity as network_connectivity, diagnostics as network_diagnostics,
                        downloads as network_downloads, registry as network_registry,
                        sources as network_sources, tls as tls_support,
@@ -57,13 +62,13 @@ from ..network import (connectivity as network_connectivity, diagnostics as netw
 from ..torrents import mapper as torrent_mapper
 from .. import metrics
 from ..storage import AVAILABLE, status_for_path
-from ..storage.sleep import StorageSleepingError, require_awake, sleeping_path, clock_info as library_clock_info
+from ..storage.sleep import StorageSleepingError, download_library_access, require_awake, sleeping_path, clock_info as library_clock_info
 from ..storage import preflight as storage_preflight
 from ..storage import path_policy
 from ..api import auth
 from ..api import tasks as background_tasks
 from .. import __version__, application_update
-from .. import backup
+from .. import backup, background
 from .episodes import (_episode_progress, _episode_start_number)
 from .names import search_name
 
@@ -84,6 +89,7 @@ STATE_DIR = Path(os.getenv("ANM_STATE_DIR", str(PROJECT_ROOT / ".local" / "state
 RUNTIME_DB = Path(os.getenv("ANM_RUNTIME_CATALOG_DB", str(STATE_DIR / "catalog" / "runtime.sqlite3")))
 TORRENT_POOL = Path(os.getenv("ANM_TORRENT_POOL_DIR", "/Torrents"))
 SYNC_STATUS_FILE = Path(os.getenv("ANM_SYNC_STATUS_FILE", str(STATE_DIR / "sync-status.json")))
+CATALOG_SELECTION_LOCK = threading.Lock()
 LATEST_ARCHIVE_URL = "https://raw.githubusercontent.com/bangumi/Archive/master/aux/latest.json"
 USER_AGENT = f"AnimeMachine/{__version__} (ANM; metadata catalog)"
 GENERIC_TAGS = {"tv", "剧场版", "日本", "日本动画", "动画", "anime", "ova", "oad", "web"}
@@ -829,6 +835,7 @@ def infer_original_language(title: str, countries: Iterable[tuple[str, str]] = (
     return "ja"
 
 
+@lru_cache(maxsize=65536)
 def title_origin_language(title: str, language: str | None, japanese: bool) -> str:
     """Disambiguate the old Japanese fallback for title visibility only."""
     original = str(language or "ja").split("-", 1)[0]
@@ -837,6 +844,7 @@ def title_origin_language(title: str, language: str | None, japanese: bool) -> s
     return original
 
 
+@lru_cache(maxsize=131072)
 def translated_title(original: str, language: str, candidate: str | None,
                      candidate_language: str | None) -> bool:
     base = str(candidate_language or "").split("-", 1)[0]
@@ -1767,6 +1775,7 @@ def write_database(path: Path, rows: list[BuildItem], archive_meta: dict[str, An
                 ("license_notice", "Bangumi entries: CC BY-SA 3.0" + ("; Wikidata: CC0" if uses_wikidata else "")),
                 ("build_state", "enriching"),
                 ("feature_schema_version", "17"),
+                ("theme_rule_version", THEME_RULE_VERSION),
                 ("release_event_source_version", RELEASE_EVENT_SOURCE_VERSION),
                 ("english_display_title_policy", "quality-v4")
             ]
@@ -2255,6 +2264,31 @@ def localized_watches(db_path: Path, language: str) -> list[dict[str, Any]]:
 
 
 
+def _prepare_query_title_flags(db: sqlite3.Connection, scope: str, values: list[Any]) -> None:
+    """Classify one read snapshot without SQLite/Python callbacks per sort row."""
+    db.execute('PRAGMA temp_store=MEMORY')
+    db.execute('CREATE TEMP TABLE _query_title_flags(anime_id INTEGER PRIMARY KEY,origin TEXT,translated INTEGER)')
+    works = {}
+    for identity, title, language, chinese, english, japanese in db.execute(
+            "SELECT w.id,w.title_ja,w.original_language,w.title_zh_hans,w.title_en,"
+            "EXISTS(SELECT 1 FROM anime_country c WHERE c.anime_id=w.id AND c.country_code='JP') "
+            f"FROM anime_work w{scope}", values):
+        origin = title_origin_language(title, language, bool(japanese))
+        translated = (translated_title(title, origin, chinese, 'zh-Hans')
+                      or translated_title(title, origin, english, 'en'))
+        works[identity] = [title, origin, translated]
+    missing = [identity for identity, row in works.items() if not row[2]]
+    if missing:
+        for identity, title, language in db.execute(
+                'SELECT anime_id,title,language FROM anime_title WHERE anime_id IN (SELECT value FROM json_each(?))',
+                (json.dumps(missing),)):
+            row = works[identity]
+            if not row[2]:
+                row[2] = translated_title(row[0], row[1], title, language)
+    db.executemany('INSERT INTO _query_title_flags VALUES(?,?,?)',
+                   ((identity, row[1], int(row[2])) for identity, row in works.items()))
+
+
 def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str, Any] | None = None,
                   *, hidden_bgm_ids: Iterable[int] = (), followed_bgm_ids: Iterable[int] = (),
                   include_torrent_details: bool = True) -> dict[str, Any]:
@@ -2295,14 +2329,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
                           "WHERE aa.anime_id=w.id AND aa.action_kind='follow' AND aa.state='submitted' "
                           "AND aps.anime_id=w.id AND aps.deleted_at IS NULL),0)"
                           if has_ani_rss_action_table else "CAST(0 AS INTEGER)")
-    japanese_title = "EXISTS(SELECT 1 FROM anime_country tc WHERE tc.anime_id=w.id AND tc.country_code='JP')"
-    original_language_expr = f"title_origin_language(w.title_ja,w.original_language,{japanese_title})"
-    translated_expr = (
-        f"(translated_title(w.title_ja,{original_language_expr},w.title_zh_hans,'zh-Hans') "
-        f"OR translated_title(w.title_ja,{original_language_expr},w.title_en,'en') "
-        "OR EXISTS(SELECT 1 FROM anime_title tt WHERE tt.anime_id=w.id "
-        f"AND translated_title(w.title_ja,{original_language_expr},tt.title,tt.language)))"
-    )
+    original_language_expr = '(SELECT origin FROM _query_title_flags tf WHERE tf.anime_id=w.id)'
+    translated_expr = '(SELECT translated FROM _query_title_flags tf WHERE tf.anime_id=w.id)'
     owner_expr = "COALESCE(w.physical_owner_anime_id,w.id)"
     acquired_expr = ("EXISTS(SELECT 1 FROM ani_rss_subscription ans WHERE ans.anime_id=w.id AND ans.deleted_at IS NULL) "
                      f"OR EXISTS(SELECT 1 FROM runtime_work rw WHERE rw.anime_id={owner_expr} AND rw.library_state='existing') "
@@ -2314,6 +2342,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
                      "OR NOT EXISTS(SELECT 1 FROM anime_country fc WHERE fc.anime_id=w.id AND COALESCE(fc.country_code,'')<>'')) "
                      f"AND {translated_expr}))")
     if radar_mode:
+        from ..torrents.content_policy import allowed_catalog_sql, excluded_tag
+        hard_where.append('(' + allowed_catalog_sql() + ')')
         hard_where.append("(EXISTS(SELECT 1 FROM anime_country rc WHERE rc.anime_id=w.id AND rc.country_code='JP') "
                           "OR NOT EXISTS(SELECT 1 FROM anime_country rc WHERE rc.anime_id=w.id AND rc.country_code!='OTHER'))")
         hard_where.append(f"NOT ({original_language_expr}='zh' AND NOT {translated_expr} AND NOT ({acquired_expr}))")
@@ -2354,6 +2384,11 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
             where.append("EXISTS(SELECT 1 FROM anime_studio_cluster ast WHERE ast.anime_id=w.id AND ast.cluster_name=?)")
             values.append(studio)
     start_from, start_to = value("start_from"), value("start_to")
+    continuing_only=radar_mode and value('continuing')=='1'
+    include_continuing=radar_mode and value('include_continuing')=='1'
+    continuing_sql="""(w.media_code='tv' AND
+        (COALESCE(w.episode_count,0)>=100 OR EXISTS(SELECT 1 FROM ani_rss_subscription ls
+            WHERE ls.anime_id=w.id AND ls.deleted_at IS NULL AND ls.current_episode>=100)))"""
     date_clauses: list[str] = []
     premiere_expr = ("CASE WHEN length(w.raw_date)=10 AND date(w.raw_date,'+0 days')=w.raw_date "
                      "THEN w.raw_date ELSE CASE WHEN length(w.start_month)=7 AND strftime('%Y-%m',w.start_month||'-01')=w.start_month "
@@ -2376,7 +2411,9 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
             bound_values.append(start_to)
         return (" AND ".join(clauses) if clauses else "1"), bound_values
 
-    if radar_mode:
+    if continuing_only:
+        hard_where.append(continuing_sql)
+    elif radar_mode:
         tv_range, tv_values = month_bounds("w.start_month")
         movie_start_range, movie_start_values = month_bounds("w.start_month")
         release_range, release_values = month_bounds("substr(re.release_date,1,7)")
@@ -2389,6 +2426,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
             f"({missing_bd_expr} AND {movie_release_expr} IS NOT NULL AND ({resource_range})))))"
         )
         hard_values.extend([*tv_values, *movie_start_values, *release_values, *resource_values])
+        if include_continuing:
+            hard_where[0]=f'({hard_where[0]} OR {continuing_sql})'
         date_clauses = [tv_range] if start_from or start_to else []
     else:
         if start_from:
@@ -2468,7 +2507,9 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
         JOIN runtime_torrent rt ON rt.info_hash=rtw.info_hash
         JOIN runtime_work rw ON rw.private_work_id=rtw.private_work_id
         WHERE rtw.anime_id=w.id AND rt.scan_state!='reject' AND rt.metadata_state='available'
-          AND rw.scope_state NOT IN ('excluded','excluded_long_running')"""
+          AND rw.scope_state<>'excluded'"""
+    if config.get('scope',{}).get('excludeLongRunningContinuous',False):
+        eligibility_sql+=" AND rw.scope_state<>'excluded_long_running'"
     eligibility_values: list[Any] = []
     resolution_expr = "CASE WHEN lower(COALESCE(CAST(rt.video_height AS TEXT)||rt.video_scan,'unknown')) IN ('480p','540p','576p') THEN '480p-576p' ELSE lower(COALESCE(CAST(rt.video_height AS TEXT)||rt.video_scan,'unknown')) END"
     dimensions = [
@@ -2547,6 +2588,7 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
     title_expr = "COALESCE(w.title_zh_hans,w.title_ja)" if locale == "zh-Hans" else ("COALESCE(w.title_en,w.title_ja)" if locale == "en" else "w.title_ja")
     recent_episode_available = True
     sort = requested_sort
+    activity_projection = None
     seed = value("seed") or instance_random_seed(db_path) or "anm"
     direction = "DESC" if value("direction") == "desc" else "ASC"
     primary = {
@@ -2617,6 +2659,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
                                 "WHERE aa.anime_id=w.id AND aa.action_kind='follow' AND aa.state='submitted' "
                                 "AND ans.anime_id=w.id AND ans.deleted_at IS NULL")
         followed = "(SELECT MAX(stamp) FROM (" + " UNION ALL ".join(follow_times) + ") WHERE stamp<=julianday('now'))"
+        activity_projection = (updated, followed)
+        updated, followed = 'w._anm_latest', 'w._anm_followed'
         activity = f"MAX(COALESCE({updated},0),COALESCE({followed},0))"
         aired = (f"CASE WHEN ({exact_date} AND w.raw_date<='{today}') OR "
                  f"(w.start_month<>'' AND w.start_month<'{today[:7]}') OR {updated} IS NOT NULL THEN 1 ELSE 0 END")
@@ -2644,7 +2688,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
     if hidden and not q:
         hard_where.append("w.bgm_id NOT IN (SELECT value FROM json_each(?))")
         hard_values.append(json.dumps(hidden))
-    predicate = " WHERE " + " AND ".join(base_where + hard_where + where)
+    selection_clauses = base_where + hard_where + where
+    predicate = " WHERE " + " AND ".join(selection_clauses)
     predicate_values = hard_values + values
     search_expanded = bool(q and len(where) > 1)
     filter_dimension_count = max(0, len(where) - 1) if q else 0
@@ -2660,7 +2705,8 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
             WHEN EXISTS(SELECT 1 FROM anime_title kt WHERE kt.anime_id=w.id AND lower(kt.title)=lower(?)) THEN 3
             WHEN EXISTS(SELECT 1 FROM anime_title kt WHERE kt.anime_id=w.id AND lower(kt.title) LIKE lower(?)) THEN 2
             ELSE 1 END"""
-        predicate = " WHERE " + " AND ".join(base_where + hard_where + [keyword_clause])
+        selection_clauses = base_where + hard_where + [keyword_clause]
+        predicate = " WHERE " + " AND ".join(selection_clauses)
         predicate_values = hard_values + [f"%{q}%"]
         ranked_prefix = (f"WITH ranked AS (SELECT w.*, ({filter_score_expr}) AS filter_match_count, "
                          f"({keyword_rank_expr}) AS keyword_match_rank FROM anime_work w{predicate}) SELECT w.* FROM ranked w")
@@ -2673,23 +2719,46 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
         ranked_prefix = f"SELECT w.* FROM anime_work w{predicate}"
         ranking_prefix = ""
         row_values = predicate_values
+    if activity_projection:
+        # Compute resource/subscription timestamps once per matching work;
+        # repeating the correlated unions in each sort key multiplies the scan.
+        latest_sql, followed_sql = activity_projection
+        ranked_prefix = (f'WITH page_candidates AS MATERIALIZED ({ranked_prefix}), '
+                         f'release_candidates AS MATERIALIZED (SELECT w.*,{latest_sql} AS _anm_latest,'
+                         f'{followed_sql} AS _anm_followed FROM page_candidates w) '
+                         'SELECT w.* FROM release_candidates w')
+    # The title-dependent clauses contain no bound values. Keep every other
+    # restriction, especially the quarter, before classifying title candidates.
+    title_scope = ' WHERE ' + ' AND '.join(clause for clause in selection_clauses
+                                           if '_query_title_flags' not in clause)
     with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
         db.row_factory = sqlite3.Row
+        if radar_mode:
+            db.create_function('anm_excluded_tag', 1, excluded_tag, deterministic=True)
         db.create_function("seeded_rank", 2, lambda anime_id, s: hashlib.sha256(f"{s}:{anime_id}".encode()).hexdigest(), deterministic=True)
-        db.create_function("title_origin_language", 3, title_origin_language, deterministic=True)
-        db.create_function("translated_title", 4, translated_title, deterministic=True)
         db.create_function("search_name", 1, search_name, deterministic=True)
         db.create_function("episode_sort_number", 4, lambda anime_id, count, start, current:
                            _episode_progress(db, anime_id, count, start, [current], [])["current"] or 0)
         has_runtime = bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_work'").fetchone())
-        total = db.execute(f"SELECT count(*) FROM anime_work w{predicate}", predicate_values).fetchone()[0]
         # Page first, then enrich only the visible rows.  Doing correlated
         # aggregates before ORDER BY made a 30k-work catalog needlessly scan
         # child tables for every work.
         default_radar = radar_mode and not q
-        rows = dict_rows(db.execute(
-            f"{ranked_prefix} ORDER BY {ranking_prefix}{order} LIMIT ? OFFSET ?",
-            row_values + order_values + ([1000000, 0] if default_radar else [limit, offset])))
+        # Concurrent SQLite/Python callback loops contend for the GIL on each
+        # row. Serialize selection only; enrichment and other APIs remain free.
+        with CATALOG_SELECTION_LOCK:
+            if '_query_title_flags' in ranked_prefix + order:
+                _prepare_query_title_flags(db, title_scope, predicate_values)
+            total = db.execute(f"SELECT count(*) FROM anime_work w{predicate}", predicate_values).fetchone()[0]
+            rows = dict_rows(db.execute(
+                f"{ranked_prefix} ORDER BY {ranking_prefix}{order} LIMIT ? OFFSET ?",
+                row_values + order_values + ([1000000, 0] if default_radar else [limit, offset])))
+        for row in rows:
+            row.pop('_anm_latest', None)
+            row.pop('_anm_followed', None)
+        if continuing_only or include_continuing:
+            for row in rows:
+                row['continuing']=continuing_only or bool((start_from and row['start_month']<start_from) or (start_to and row['start_month']>start_to))
         radar_latest = {}
         radar_evidence_unavailable = False
         if radar_mode:
@@ -2704,7 +2773,7 @@ def query_catalog(db_path: Path, params: dict[str, list[str]], config: dict[str,
                 subscribed = db.execute('SELECT 1 FROM ani_rss_subscription WHERE anime_id=? AND deleted_at IS NULL LIMIT 1',
                                         (row['id'],)).fetchone()
                 translated = db.execute(f'SELECT {translated_expr} FROM anime_work w WHERE w.id=?', (row['id'],)).fetchone()[0]
-                if (subscribed or row['bgm_id'] in tracked_identities or row['id'] in radar_latest
+                if (continuing_only or row.get('continuing') or subscribed or row['bgm_id'] in tracked_identities or row['id'] in radar_latest
                         or (row['media_code'] in {'tv', 'movie'} and translated)):
                     visible.append(row)
             total = len(visible)
@@ -3168,7 +3237,8 @@ def catalog_detail(db_path: Path, anime_id: int, config: dict[str, Any] | None =
                     JOIN runtime_torrent t ON t.info_hash=tw.info_hash WHERE rw.anime_id=? AND rw.target_unc=?""",
                     (runtime_catalog.physical_anime_id(db, anime_id), target.get("path"))) if value[0]}
                 target["subtitleApplicable"] = not classes or bool(classes - serial_classes)
-        result["torrents"] = runtime_catalog.torrents_for_anime(db, anime_id, config) if has_runtime else []
+        result["torrents"] = runtime_catalog.torrents_for_anime(db, anime_id, config, include_pending=True) if has_runtime else []
+        result["downloadTasks"] = download_tasks.stored_for_anime(db, anime_id) if has_runtime else []
         subscriptions = ani_rss.subscriptions_for_anime(db_path, anime_id) if ani_connection_ready else []
         result["ani_rss"] = {
             "state": ani_state,
@@ -4114,18 +4184,6 @@ class CatalogWarmup:
         ])]
         return params
 
-    def _ani_prefetch(self, anime_id: int, config: dict[str, Any], generation: int) -> None:
-        if not self._current(generation):
-            return
-        with self.background_budget.lease("aniRss", stop_event=self.stop_event) as allowed:
-            if not allowed or not self._current(generation):
-                return
-            try:
-                if ani_rss.background_search_due(self.db_path, anime_id, config):
-                    ani_rss.search(self.db_path, anime_id, config)
-            except (OSError, ValueError, RuntimeError, sqlite3.Error, urllib.error.URLError):
-                return
-
     def _wait_for_images(self, anime_ids: Iterable[int], generation: int, stage: str) -> bool:
         if self.image_fetcher is None:
             return True
@@ -4287,8 +4345,6 @@ class CatalogWarmup:
                 yield group_index, anime_ids
 
     def _run(self, seed: str, generation: int) -> None:
-        ani_pool: concurrent.futures.ThreadPoolExecutor | None = None
-        ani_scan_lease: Any = None
         try:
             try:
                 imported = cover_pack.seed(self.db_path)
@@ -4312,26 +4368,6 @@ class CatalogWarmup:
                                and ani_state.get("effective_mode") in {"prefer", "fallback"})
             except (OSError, sqlite3.Error, ValueError):
                 ani_enabled = False
-            ani_workers = max(1, min(4, int(os.getenv("ANM_ANI_RSS_PREFETCH_WORKERS", "3"))))
-            ani_scan_acquired = False
-            if ani_enabled:
-                ani_scan_lease = ani_rss.background_resource_scan_lease()
-                ani_scan_acquired = bool(ani_scan_lease.__enter__())
-            ani_pool = concurrent.futures.ThreadPoolExecutor(
-                max_workers=ani_workers, thread_name_prefix="anm-ani-prefetch"
-            ) if ani_enabled and ani_scan_acquired else None
-            ani_prefetch_enabled = ani_pool is not None
-            ani_futures: list[concurrent.futures.Future[Any]] = []
-            ani_scheduled: set[int] = set()
-            def schedule_ani(values: Iterable[int]) -> None:
-                if ani_pool is None:
-                    return
-                for raw in values:
-                    anime_id = int(raw)
-                    if anime_id in ani_scheduled:
-                        continue
-                    ani_scheduled.add(anime_id)
-                    ani_futures.append(ani_pool.submit(self._ani_prefetch, anime_id, config, generation))
             started = time.monotonic()
             with self.lock:
                 self.throughput_ewma = 0.0
@@ -4354,7 +4390,7 @@ class CatalogWarmup:
             self._update_stage("retry", total=0, done=0, failed=0)
             self._set_state("paused" if self.state.get("controls", {}).get("paused") else "warming", "recent")
             self._announce(total=recent_all, page_size=page_size, prefetch_pages=prefetch_pages,
-                           network=network, ani_enabled=ani_prefetch_enabled)
+                           network=network, ani_enabled=ani_enabled)
 
             # The configured random landing pages are the highest background priority.
             # Process the bounded page window strictly page-by-page so page 1 completes
@@ -4370,15 +4406,7 @@ class CatalogWarmup:
                 needed = self._needed_ids(anime_ids)
                 if not self.start_reported:
                     self._announce(total=recent_all, page_size=page_size, prefetch_pages=prefetch_pages,
-                                   network=network, ani_enabled=ani_prefetch_enabled)
-                if ani_pool is not None:
-                    marks = ",".join("?" for _ in anime_ids)
-                    with contextlib.closing(sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
-                        priority_recent = [int(row[0]) for row in db.execute(
-                            f"SELECT id FROM anime_work WHERE id IN ({marks}) AND start_month>=? AND start_month<=? ORDER BY id",
-                            [*anime_ids, start_month, end_month],
-                        )]
-                    schedule_ani(priority_recent)
+                                   network=network, ani_enabled=ani_enabled)
                 if not needed:
                     continue
                 self._set_current(needed, "recent")
@@ -4413,7 +4441,7 @@ class CatalogWarmup:
                         break
                     if not self.start_reported:
                         self._announce(total=recent_all, page_size=page_size, prefetch_pages=prefetch_pages,
-                                       network=network, ani_enabled=ani_prefetch_enabled)
+                                       network=network, ani_enabled=ani_enabled)
                     if not self._wait_for_images(needed, generation, "recent"):
                         break
                     available, no_image, failed, retry = self._result_counts(needed)
@@ -4426,16 +4454,14 @@ class CatalogWarmup:
                     self._advance_stage("recent", len(needed), failed=len(retry_ids))
                     self._set_current([], "recent")
                 self._mark_prepared_through(anime_ids)
-                schedule_ani(anime_ids)
                 stage = self.snapshot().get("stages", {}).get("recent", {})
                 progress_pct = 100.0 * int(stage.get("done") or 0) / recent_all if recent_all else 100.0
                 elapsed = max(.001, time.monotonic() - started)
-                ani_done = sum(1 for future in ani_futures if future.done() and not future.cancelled())
                 metrics.progress(
                     f"[images] recent {stage.get('done', 0)}/{recent_all} ({progress_pct:.1f}%) "
                     f"available={totals['available']} noImage={totals['noImage']} errors={totals['failed']} "
                     f"rate={max(1, int(stage.get('done') or 0)) / elapsed:.2f}/s "
-                    f"Ani-RSS={ani_done}/{len(ani_futures)} elapsed={elapsed:.1f}s"
+                    f"elapsed={elapsed:.1f}s"
                 )
 
             self._set_state("paused" if self.state.get("controls", {}).get("paused") else "warming", "history")
@@ -4461,7 +4487,6 @@ class CatalogWarmup:
                 self._mark_prepared_through(anime_ids)
                 # background_search_due rejects month 25+; queue order therefore follows
                 # image history exactly from month 7 through the rolling 24-month cutoff.
-                schedule_ani(anime_ids)
                 stage = self.snapshot().get("stages", {}).get("history", {})
                 progress_pct = 100.0 * int(stage.get("done") or 0) / history_total if history_total else 100.0
                 elapsed = max(.001, time.monotonic() - started)
@@ -4515,7 +4540,6 @@ class CatalogWarmup:
                     self.stop_event.wait(1.0)
 
             if self._current(generation):
-                ani_done = sum(1 for future in ani_futures if future.done() and not future.cancelled())
                 processed = recent_all + history_total
                 self._set_retry_pending(0)
                 self._set_current([], "warm")
@@ -4524,28 +4548,21 @@ class CatalogWarmup:
                 self._set_state("warm", "warm")
                 metrics.progress(
                     f"[images] preload complete works={processed} remainingErrors={len(retry_ids)} "
-                    f"Ani-RSS={ani_done}/{len(ani_futures)} elapsed={time.monotonic() - started:.1f}s",
+                    f"elapsed={time.monotonic() - started:.1f}s",
                     final=True,
                 )
                 log_event("INFO", "catalog_warmup_complete", seed=seed, works=processed,
-                          remainingErrors=len(retry_ids), aniRss=ani_prefetch_enabled)
+                          remainingErrors=len(retry_ids), aniRss=ani_enabled)
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
             metrics.end_progress()
             if self._current(generation):
                 self._set_state("failed", self.state.get("stage") or "", error=f"{type(exc).__name__}: {exc}")
                 log_event("ERROR", "catalog_warmup_failed", error=f"{type(exc).__name__}: {exc}")
-        finally:
-            if ani_pool is not None:
-                # Keep the scan lease until all already-running calls finish. Queued
-                # work may be cancelled, but a later scheduled pass must never overlap.
-                ani_pool.shutdown(wait=True, cancel_futures=not self._current(generation))
-            if ani_scan_lease is not None:
-                ani_scan_lease.__exit__(None, None, None)
 
 
 _ADMIN_GET_PATHS = frozenset({
     "/api/library/corrections", "/api/tasks", "/api/backup", "/api/backup/status",
-    "/api/library/layout-preview",
+    "/api/library/layout-preview", "/api/library/migration", "/api/library/editions", "/api/library/review",
     "/api/logs", "/api/history", "/api/archive/update", "/api/maintenance/status", "/api/auth/users",
     "/api/diagnostics/network", "/api/diagnostics/playback", "/api/images/preload", "/api/system/health",
     "/api/update/status",
@@ -4553,7 +4570,8 @@ _ADMIN_GET_PATHS = frozenset({
 _ADMIN_POST_PATHS = frozenset({
     "/api/library/corrections", "/api/tasks/retry", "/api/backup/preview", "/api/backup/restore",
     '/api/update/offline',
-    "/api/library/layout-preview",
+    "/api/library/layout-preview", "/api/library/migration",
+    "/api/library/editions",
     "/api/archive/update", "/api/archive/import", "/api/images/refresh", "/api/metadata/repair",
     "/api/catalog/reshuffle", "/api/ani-rss/sync", "/api/connections/test",
     "/api/connections/qbittorrent/credential", "/api/connections/ani-rss/credential",
@@ -4583,6 +4601,13 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                   startup_started_monotonic: float | None = None,
                   restart_callback: Callable[[], None] | None = None):
     credential_store.load_into_environment(STATE_DIR)
+    def reset_changed_network(before: dict[str, Any], after: dict[str, Any]) -> None:
+        changed = any(before.get('components', {}).get(key, {}).get('endpoint')
+                      != after.get('components', {}).get(key, {}).get('endpoint')
+                      for key in ('aniRss', 'downloadClient'))
+        if changed or before.get('metadata', {}).get('network', {}) != after.get('metadata', {}).get('network', {}):
+            transport.reset()
+
     static_dir = PACKAGE_ROOT / "web" / "static"
     plans = plan_dir or (db_path.parent / "plans")
     archive_updater = archive_update.ArchiveUpdater(
@@ -4599,6 +4624,9 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     )
     maintenance_lock = threading.Lock()
     layout_preview_state: dict[str, Any] = {"state": "idle"}
+    migration_store = library_migration.Store(STATE_DIR / 'library-migration.sqlite3',
+                                             publication_lock=DATABASE_MAINTENANCE_LOCK,runtime_db=RUNTIME_DB)
+    migration_manager = library_migration.Manager(migration_store, db_path, config_store.read)
     maintenance: dict[str, dict[str, Any]] = {
         "images": {"state": "idle", "done": 0, "total": 0, "priorityDone": 0, "priorityTotal": 0, "failed": 0},
         "metadata": {"state": "idle", "processed": 0, "repaired": 0, "failed": 0},
@@ -4607,8 +4635,39 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
         "torrentSearch": {},
         "aniRssSearch": {},
     }
+
+    def report_ani_rss_refresh(*, failed: bool = False, refreshed: bool = False,
+                               next_check: float | None = None, error_type: str | None = None,
+                               reset: bool = False) -> None:
+        with maintenance_lock:
+            if reset:
+                maintenance.pop("aniRssRefresh", None)
+                return
+            previous = maintenance.get("aniRssRefresh", {})
+            status = background_tasks.refresh_status(previous, failed=failed, refreshed=refreshed, next_check=next_check)
+            if status:
+                maintenance["aniRssRefresh"] = status
+        if previous.get("state") != status.get("state"):
+            if failed:
+                log_event("WARNING", "ani_rss_resource_refresh_partial", errorType=error_type)
+            elif status.get("state") == "recovered":
+                log_event("INFO", "ani_rss_resource_refresh_recovered", failedChecks=previous.get("failed", 0))
+
     media_tokens = playback.MediaTokenRegistry()
     viewing_store = viewing.Store(auth_store.path.parent / "viewing.sqlite3")
+    migration_store.viewing_store = viewing_store
+    def require_stable_library_config(draft: dict[str,Any]):
+        if not library_migration.active(None,db_path):
+            return
+        def boundary(value: dict[str,Any]):
+            deployment=value.get('deployment',{})
+            components=value.get('components',{})
+            return [deployment.get('libraryUncRoot'),deployment.get('qbtLibraryRoot'),
+                    components.get('downloadClient',{}).get('endpoint'),
+                    components.get('aniRss',{}).get('endpoint'),components.get('aniRss',{}).get('mediaPath'),
+                    value.get('externalLibraries',[])]
+        if boundary(draft)!=boundary(config_store.read()):
+            raise ValueError('migration_busy')
     follow_store = follows.Store(auth_store.path.parent / "follows.sqlite3")
     backup_manager = backup.Manager(STATE_DIR, config_store, auth_store.path, auth_enabled=auth_store.enabled)
     viewing_store.normalize_catalog_episodes(db_path)
@@ -4619,7 +4678,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     playback_diagnostics = playback.PlaybackDiagnostics()
     runtime_health_lock = threading.RLock()
     runtime_health: dict[str, dict[str, Any]] = {
-        "qbittorrent": {"status": "warning", "detail": "unknown", "updatedAt": 0.0},
+        "qbittorrent": {"status": "info", "detail": "unknown", "updatedAt": 0.0},
     }
     health_cache_lock = threading.Lock()
     health_cache: dict[str, Any] = {"expires": 0.0, "payload": None}
@@ -4641,8 +4700,10 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     login_lock = threading.Lock()
     login_failures: dict[str, deque[float]] = {}
     interactive_until = [0.0]
+    interactive_queries = [0]
     catalog_work_lock = threading.Lock()
     submission_guard_lock = threading.Lock()
+    torrent_submission_lock = threading.Lock()
     submission_reservations: dict[str, int] = {}
     recovery_lock = threading.Lock()
     recovery_file = Path(os.getenv("ANM_MAINTENANCE_RECOVERY_FILE", str(db_path.parent / "maintenance-recovery.json")))
@@ -4769,17 +4830,30 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     def mark_interactive(seconds: float = 8.0) -> None:
         interactive_until[0] = max(interactive_until[0], time.monotonic() + seconds)
 
+    def user_interacting() -> bool:
+        return interactive_queries[0] > 0 or time.monotonic() < interactive_until[0]
+
+    @contextlib.contextmanager
+    def foreground_query():
+        with maintenance_lock:
+            interactive_queries[0] += 1
+        try:
+            yield
+        finally:
+            with maintenance_lock:
+                interactive_queries[0] -= 1
+
     def background_cooperate() -> None:
-        if time.monotonic() < interactive_until[0]:
+        if user_interacting():
             time.sleep(0.12)
 
     performance = PerformanceBaseline(startup_started_monotonic, STATE_DIR / "performance-baseline.json")
     background_budget = BackgroundTaskBudget(
-        image_fetcher, interactive=lambda: time.monotonic() < interactive_until[0])
+        image_fetcher, interactive=user_interacting)
     set_active_background_budget(background_budget)
     catalog_warmup = CatalogWarmup(
         db_path, config_store, image_fetcher,
-        interactive=lambda: time.monotonic() < interactive_until[0], ready_event=warmup_ready,
+        interactive=user_interacting, ready_event=warmup_ready,
         started_callback=warmup_started_callback, background_budget=background_budget, performance=performance,
     )
     if start_warmup:
@@ -4819,34 +4893,20 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
         items: list[dict[str, Any]] = []
 
         network_payload = network_diagnostics.snapshot(db_path, current)
-        network_items = list(network_payload.get("items") or [])
-        degraded_services: list[str] = []
-        sampled = 0
-        for service in ("bangumi_api", "bangumi_image"):
-            service_items = [item for item in network_items if item.get("service") == service]
-            sampled_items = [item for item in service_items if int(item.get("samples") or 0) > 0]
-            sampled += len(sampled_items)
-            if sampled_items and not any(
-                float(item.get("recentSuccessRate") or 0) >= 0.5
-                and float(item.get("cooldownUntil") or 0) <= now
-                for item in sampled_items
-            ):
-                degraded_services.append(service)
-        network_status = "warning" if degraded_services or sampled == 0 else "normal"
-        items.append({"id": "network", "status": network_status,
-                      "detail": "degraded" if degraded_services else "ready" if sampled else "unknown",
-                      "info": {"route": str((network_payload.get("route") or {}).get("mode") or "direct"),
-                               "sampled": sampled, "degraded": len(degraded_services)}})
+        items.append(network_diagnostics.health_summary(network_payload, now=now, offline=network_connectivity.is_offline()))
 
         ani_settings = current.get("components", {}).get("aniRss", {})
         ani_mode = str(ani_settings.get("mode") or "manual")
         ani_state = ani_rss.state(db_path, current)
         ani_connection = str(ani_state.get("connectionState") or ani_state.get("connection_state") or "unknown")
         if ani_mode == "manual":
-            items.append({"id": "aniRss", "status": "normal", "detail": "manual",
+            items.append({"id": "aniRss", "status": "info", "detail": "manual",
                           "info": {"mode": ani_mode, "connectionState": ani_connection}})
         elif ani_connection == "ready":
             items.append({"id": "aniRss", "status": "normal", "detail": "ready",
+                          "info": {"mode": ani_mode, "connectionState": ani_connection}})
+        elif not ani_state.get('credentialConfigured') or ani_connection in {'unknown', 'unconfigured', 'not_configured', 'disabled', 'checking', 'connecting'}:
+            items.append({"id": "aniRss", "status": "info", "detail": 'not_configured' if not ani_state.get('credentialConfigured') else 'warming',
                           "info": {"mode": ani_mode, "connectionState": ani_connection}})
         else:
             items.append({"id": "aniRss", "status": "warning", "detail": "unavailable",
@@ -4858,13 +4918,13 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
         qbt_configured = qbt_enabled and qbt_runtime.configured(current)
         observed: dict[str, Any] = {}
         if not qbt_enabled:
-            qbt_summary = {"id": "qbittorrent", "status": "normal", "detail": "disabled"}
+            qbt_summary = {"id": "qbittorrent", "status": "info", "detail": "disabled"}
         elif not qbt_configured:
-            qbt_summary = {"id": "qbittorrent", "status": "normal", "detail": "not_configured"}
+            qbt_summary = {"id": "qbittorrent", "status": "info", "detail": "not_configured"}
         else:
             with runtime_health_lock:
                 observed = dict(runtime_health.get("qbittorrent") or {})
-            qbt_summary = {"id": "qbittorrent", "status": observed.get("status", "warning"),
+            qbt_summary = {"id": "qbittorrent", "status": observed.get("status", "info"),
                            "detail": observed.get("detail", "unknown")}
         qbt_summary["info"] = {"enabled": qbt_enabled, "updatedAt": float(observed.get("updatedAt") or 0) if qbt_enabled and qbt_configured else 0}
         items.append(qbt_summary)
@@ -4873,29 +4933,41 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             storage = storage_preflight.check_config(current, timeout=1.5)
         except (OSError, ValueError, RuntimeError):
             storage = {}
-        storage_warning = False
+        used_storage = set()
+        with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as storage_db:
+            tables = {row[0] for row in storage_db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'runtime_work' in tables and storage_db.execute("SELECT 1 FROM runtime_work WHERE library_state='existing' LIMIT 1").fetchone():
+                used_storage.add('library')
+            if 'external_media_file' in tables and storage_db.execute("SELECT 1 FROM external_media_file WHERE source_id GLOB 'local:*' AND match_state='verified' LIMIT 1").fetchone():
+                used_storage.add('library')
+            if 'runtime_torrent' in tables and storage_db.execute('SELECT 1 FROM runtime_torrent LIMIT 1').fetchone():
+                used_storage.add('torrentPool')
+        neutral_states = {'', 'not_configured', AVAILABLE, 'sleeping'}
+        def storage_needs_attention(key: str, value: dict[str, Any]) -> bool:
+            state = str(value.get('state') or '')
+            if state in neutral_states:
+                return False
+            # An unused, missing mount is setup information. Previously
+            # indexed local media disappearing still needs attention.
+            if state == 'share_not_found' and key in {'library','torrentPool','aniRssMedia'} and key not in used_storage:
+                return False
+            return True
+        storage_warning = any(storage_needs_attention(key, value) for key, value in storage.items())
         library_state = str((storage.get("library") or {}).get("state") or "not_configured")
-        if library_state not in {AVAILABLE, "sleeping"}:
-            storage_warning = True
-        for key, value in storage.items():
-            state = str(value.get("state") or "")
-            if key != "library" and state not in {"", "not_configured", AVAILABLE, "sleeping"}:
-                storage_warning = True
-        storage_warnings = sum(1 for key, value in storage.items()
-                               if (key == "library" and str(value.get("state") or "") not in {AVAILABLE, "sleeping"})
-                               or (key != "library" and str(value.get("state") or "") not in {"", "not_configured", AVAILABLE, "sleeping"}))
-        items.append({"id": "storage", "status": "warning" if storage_warning else "normal",
-                      "detail": "unavailable" if storage_warning else "sleeping" if library_state == "sleeping" else "ready",
+        storage_warnings = sum(storage_needs_attention(key,value) for key,value in storage.items())
+        pending_storage = any(str(value.get('state') or '') not in neutral_states for value in storage.values())
+        items.append({"id": "storage", "status": "warning" if storage_warning else 'info' if pending_storage or library_state in {'sleeping','not_configured'} else "normal",
+                      "detail": "unavailable" if storage_warning else 'not_configured' if pending_storage else library_state if library_state in {'sleeping','not_configured'} else "ready",
                       "info": {"checked": len(storage), "warnings": storage_warnings}})
 
         preload = catalog_warmup.snapshot()
         preload_state = str(preload.get("state") or "idle")
         catalog_ready = bool(warmup_ready is None or warmup_ready.is_set())
-        preload_warning = preload_state == "failed" or not catalog_ready
+        preload_warning = preload_state == "failed"
         preload_detail = "failed" if preload_state == "failed" else (
-            "warming" if preload_state in {"warming", "paused"} else "warm" if preload_state == "warm" else "ready"
+            "warming" if not catalog_ready or preload_state in {"warming", "paused"} else "warm" if preload_state == "warm" else "ready"
         )
-        items.append({"id": "imagePreload", "status": "warning" if preload_warning else "normal",
+        items.append({"id": "imagePreload", "status": "warning" if preload_warning else 'info' if not catalog_ready or preload_state in {'warming','paused'} else "normal",
                       "detail": preload_detail, "info": {"state": preload_state,
                       "stage": str(preload.get("stage") or ""),
                       "estimatedRemaining": int(preload.get("estimatedRemaining") or 0),
@@ -4903,19 +4975,20 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
 
         playback_config = current.get("playback", {})
         sessions = playback_diagnostics.snapshot()
-        playback_degraded = any(
+        latest_sessions = {}
+        for session in sorted(sessions, key=lambda row: float(row.get('updatedAt') or 0), reverse=True):
+            latest_sessions.setdefault((session.get('source'), session.get('name')), session)
+        failed_sessions = [item for item in latest_sessions.values() if 0 <= now - float(item.get('updatedAt') or 0) <= 1800 and any(
             any(token in str(item.get(field) or "").casefold() for token in ("error", "failed", "unavailable"))
-            for item in sessions for field in ("state", "upstream")
-        )
+            for field in ("state", "upstream"))]
+        playback_degraded = bool(failed_sessions)
         if not bool(playback_config.get("enabled", True)):
-            playback_summary = {"id": "playback", "status": "normal", "detail": "disabled"}
+            playback_summary = {"id": "playback", "status": "info", "detail": "disabled"}
         else:
             playback_summary = {"id": "playback", "status": "warning" if playback_degraded else "normal",
                                 "detail": "degraded" if playback_degraded else "ready"}
         playback_summary["info"] = {"sessions": len(sessions),
-                                    "degraded": sum(1 for item in sessions if any(
-                                        token in str(item.get(field) or "").casefold()
-                                        for token in ("error", "failed", "unavailable") for field in ("state", "upstream")))}
+                                    "degraded": len(failed_sessions)}
         items.append(playback_summary)
 
         payload = {
@@ -4941,6 +5014,8 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     inventory_retry_at: dict[int, float] = {}
 
     def start_library_audit(anime_id: int | None = None) -> bool:
+        if library_migration.active(Path(config_store.read()['deployment']['libraryUncRoot']),db_path):
+            return False
         key = str(anime_id) if anime_id is not None else "all"
         with maintenance_lock:
             if maintenance["library"].get("state") == "running":
@@ -5046,7 +5121,28 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             raise
         return True
 
-    def start_torrent_search(anime_id: int) -> bool:
+    def index_search_files(directory: Path, paths: list[Path]) -> set[str]:
+        if not paths:
+            return set()
+        command = [sys.executable, "-m", "animemachine.torrents.scanner", str(directory),
+                   "--db", str(RUNTIME_DB), "--config", str(config_store.path), "--workers", "2", "--search-cache"]
+        for path in paths:
+            command.extend(("--search-file", path.name))
+        completed = subprocess.run(command, capture_output=True, timeout=30)
+        if completed.returncode not in {0, 2}:
+            raise RuntimeError("torrent_search_index_failed")
+        with contextlib.closing(sqlite3.connect(RUNTIME_DB, timeout=5)) as db:
+            hashes = {row[0] for row in db.execute("""SELECT DISTINCT info_hash FROM torrent_source
+                WHERE source_path IN (SELECT value FROM json_each(?)) AND presence_state='present'
+                  AND info_hash IS NOT NULL""", (json.dumps([str(path.absolute()) for path in paths]),))}
+        if completed.returncode == 2 and not hashes:
+            raise RuntimeError("torrent_search_index_failed")
+        return hashes
+
+    def start_torrent_search(anime_id: int,*,manual: bool=True) -> bool:
+        from ..torrents.content_policy import require_allowed
+        from ..torrents.search_identity import SearchIdentity
+        require_allowed(db_path, anime_id)
         key = str(anime_id)
         with contextlib.closing(sqlite3.connect(db_path)) as db:
             row = db.execute("SELECT bgm_id FROM anime_work WHERE id=?", (anime_id,)).fetchone()
@@ -5058,61 +5154,210 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 return False
             if sum(job.get("state") == "running" for job in maintenance["torrentSearch"].values()) >= 2:
                 return False
-            maintenance["torrentSearch"][key] = {"state": "running", "phase": "online_discovery",
+            maintenance["torrentSearch"][key] = {"state": "running", "phase": "torrent_mapping",
                                                   "animeId": anime_id, "bgmId": bgm_id, "mapped": 0}
         directory = STATE_DIR / "torrent-search" / str(bgm_id)
         progress_file = directory / "status.json"
-        def update(stats: dict[str, int]) -> None:
+        def update(**values: Any) -> None:
             with maintenance_lock:
-                maintenance["torrentSearch"][key].update(phase="torrent_mapping", **stats)
+                maintenance["torrentSearch"][key].update(values)
+
+        def read_progress() -> dict[str, Any]:
+            try:
+                return json.loads(progress_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return {}
+
         def worker() -> None:
+            phase = "torrent_mapping"
+            discovery: dict[str, Any] = {}
+            checked: set[str] = set()
+            seen: set[Path] = set()
+            published: dict[int, int] = {}
+            started_at = time.monotonic()
+            first_results: float | None = None
             try:
                 current = config_store.read()
+                scope = SearchIdentity(db_path, anime_id)
+
+                def publish(hashes: set[str]) -> None:
+                    nonlocal first_results
+                    delta = hashes - checked
+                    if not delta:
+                        return
+                    with catalog_work_lock, DATABASE_MAINTENANCE_LOCK:
+                        for target, matching in torrent_mapper.search_matches(RUNTIME_DB, scope, delta).items():
+                            if not manual and target != anime_id:
+                                continue
+                            target_bgm = int(scope.works[target]["bgm_id"])
+                            if not manual:
+                                torrent_mapper.auto_map(db_path, RUNTIME_DB, current, info_hashes=matching, expected_anime_id=target)
+                            count = runtime_catalog.publish_search_results(
+                                db_path, RUNTIME_DB, target, target_bgm, matching, identified=matching)
+                            published[target] = published.get(target, 0) + count
+                    checked.update(delta)
+                    with maintenance_lock:
+                        job = maintenance["torrentSearch"][key]
+                        count = published.get(anime_id, 0)
+                        if count and first_results is None:
+                            first_results = time.monotonic() - started_at
+                        job.update(mapped=count, checked=len(checked), revision=job.get("revision", 0) + 1,
+                                   related=[work for work in scope.related() if published.get(work["id"], 0)])
+
+                def publish_cache() -> None:
+                    paths = {path for path in directory.glob("*.torrent") if not path.is_symlink()} - seen
+                    if not paths:
+                        return
+                    if RUNTIME_DB.is_file():
+                        with contextlib.closing(sqlite3.connect(RUNTIME_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                            available = {Path(row[0]): row[1] for row in db.execute("""SELECT s.source_path,s.info_hash
+                                FROM torrent_source s JOIN torrent t USING(info_hash)
+                                WHERE s.presence_state='present' AND t.metadata_state='available'
+                                AND s.source_path IN (SELECT value FROM json_each(?))""",
+                                (json.dumps([str(path.absolute()) for path in paths]),))}
+                        publish(set(available.values()))
+                        paths -= set(available)
+                        seen.update(available)
+                    if paths:
+                        pending = sorted(paths)
+                        for offset in range(0, len(pending), 30):
+                            publish(index_search_files(directory, pending[offset:offset + 30]))
+                        seen.update(paths)
+
                 environment = os.environ.copy()
                 environment.update(REQUEST_TIMEOUT_SECONDS="8", HTTP_MAX_RETRIES="1",
                                    TORRENT_COLLECTOR_CATALOG_PATH=str(db_path))
                 command = [sys.executable, "-m", "animemachine.torrents.search", "--db", str(db_path),
                            "--anime-id", str(anime_id), "--out", str(directory), "--status", str(progress_file),
                            "--config", str(config_store.path)]
+                if not manual:
+                    command.append('--automatic')
                 progress_file.unlink(missing_ok=True)
                 from ..config.collector import settings as collector_settings
-                try:
-                    completed = subprocess.run(command, capture_output=True,
-                        timeout=collector_settings(current)['search']['timeoutSeconds'] + 15, env=environment)
-                    if completed.returncode:
-                        raise RuntimeError("torrent_search_failed")
-                except subprocess.TimeoutExpired:
-                    partial = json.loads(progress_file.read_text(encoding='utf-8')) if progress_file.is_file() else {}
-                    if not partial.get('saved'):
-                        raise RuntimeError('torrent_search_failed') from None
-                    partial['sourcesFailed'] = max(1, int(partial.get('sourcesFailed', 0)))
-                    progress_file.write_text(json.dumps(partial), encoding='utf-8')
-                discovery = json.loads(progress_file.read_text(encoding="utf-8"))
-                with maintenance_lock:
-                    maintenance["torrentSearch"][key].update(phase="torrent_mapping", **discovery)
-                with catalog_work_lock, DATABASE_MAINTENANCE_LOCK:
-                    if playback.viewing_identities(db_path, [anime_id])[anime_id] != bgm_id:
-                        raise RuntimeError("Catalog identity changed; search again")
-                    with maintenance_lock:
-                        maintenance["torrentSearch"][key].update(phase="torrent_mapping", **discovery)
-                    command = [sys.executable, "-m", "animemachine.torrents.scanner", str(directory),
-                               "--db", str(RUNTIME_DB), "--config", str(config_store.path), "--workers", "2", "--limit", "1000",
-                               "--queue-output", str(STATE_DIR / "review" / "unmapped-torrents.json")]
-                    completed = subprocess.run(command, capture_output=True, timeout=120)
-                    if completed.returncode not in {0, 2}:
-                        raise RuntimeError("torrent_search_index_failed")
-                    result = torrent_mapper.remap_one_work(db_path, RUNTIME_DB, current, anime_id, progress=update)
-                    overlay = runtime_catalog.sync_overlay(db_path, RUNTIME_DB)
-                with maintenance_lock:
-                    maintenance["torrentSearch"][key].update(state="complete", phase="ready", **result,
-                        overlayTorrents=int(overlay.get("torrents", 0)), **discovery)
-                log_event("INFO", "torrent_search_complete", animeId=anime_id, saved=discovery["saved"], mapped=result["mapped"])
+                if manual:
+                    if RUNTIME_DB.is_file():
+                        with contextlib.closing(sqlite3.connect(RUNTIME_DB.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                            publish(scope.local_hashes(db))
+                    publish_cache()
+                phase = "online_discovery"
+                update(phase=phase)
+                timeout = collector_settings(current)['search']['timeoutSeconds'] + 15
+                deadline = time.monotonic() + timeout
+                saved = 0
+                next_publish = 0.0
+                with subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=environment) as process:
+                    try:
+                        while process.poll() is None and time.monotonic() < deadline:
+                            discovery = read_progress()
+                            if manual and int(discovery.get("saved", 0)) > saved and time.monotonic() >= next_publish:
+                                publish_cache()
+                                saved = int(discovery["saved"])
+                                next_publish = time.monotonic() + 5
+                            time.sleep(.5)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                    interrupted = process.returncode != 0
+                discovery = read_progress()
+                publish_cache()
+                count = published.get(anime_id, 0)
+                source_failure = bool(discovery.get("sourcesTotal")) and discovery.get("sourcesFailed") == discovery["sourcesTotal"]
+                reason = ("source_unavailable" if interrupted or source_failure
+                          else "partial_sources" if discovery.get("sourcesFailed") or discovery.get("failed") else "")
+                update(state="failed" if not count and reason == "source_unavailable" else "complete",
+                       phase="ready", reason=reason, **discovery)
+                if reason == "source_unavailable" and not count:
+                    log_event("WARNING", "torrent_search_failed", animeId=anime_id, phase="online_discovery",
+                              sourcesFailed=int(discovery.get("sourcesFailed", 0)), interrupted=interrupted)
+                else:
+                    log_event("INFO", "torrent_search_complete", animeId=anime_id,
+                              saved=int(discovery.get("saved", 0)), mapped=count, outcome=reason or "complete",
+                              checked=len(checked), firstCandidatesSeconds=round(first_results, 2) if first_results is not None else None,
+                              elapsedSeconds=round(time.monotonic() - started_at, 2))
             except Exception as exc:
-                with maintenance_lock:
-                    maintenance["torrentSearch"][key].update(state="failed", error=type(exc).__name__)
-                log_event("WARNING", "torrent_search_failed", animeId=anime_id, errorType=type(exc).__name__)
+                update(state="failed", phase=phase, reason="index_failed" if phase == "torrent_mapping" else "source_unavailable",
+                       error=type(exc).__name__)
+                log_event("WARNING", "torrent_search_failed", animeId=anime_id, phase=phase, errorType=type(exc).__name__)
         threading.Thread(target=worker, daemon=True, name=f"anm-torrent-search-{anime_id}").start()
         return True
+
+    def prepare_torrent_targets(request: dict[str, Any], current: dict[str, Any]) -> None:
+        """Resolve destinations when the user requests a preview of a chosen result."""
+        from ..config.loader import manual_policy_override
+        selected = request.get("torrentSelections") or {}
+        if not selected:
+            return
+        with catalog_work_lock, DATABASE_MAINTENANCE_LOCK:
+            for raw_id in request["animeIds"]:
+                anime_id = int(raw_id)
+                with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
+                    db.row_factory = sqlite3.Row
+                    owner = runtime_catalog.physical_anime_id(db, anime_id)
+                    info_hash = str(selected.get(str(anime_id)) or selected.get(str(owner)) or "").casefold()
+                    if not info_hash:
+                        continue
+                    targets = runtime_catalog.pending_search_targets(db, anime_id, info_hash)
+                    if not targets:
+                        continue
+                    if request.get("singleTorrent") is True:
+                        targets = {identity: {info_hash} for identity, hashes in targets.items() if info_hash in hashes}
+                    candidate = next((row for row in runtime_catalog.torrents_for_anime(db, anime_id, current, include_pending=True)
+                                      if row["infoHash"] == info_hash), None)
+                    if not candidate or not (candidate["eligible"] or (candidate["canOverride"] and manual_policy_override(
+                            request, (anime_id, owner), f"torrent:{info_hash}"))):
+                        raise ValueError("torrent_selection_unavailable")
+                    identities = playback.viewing_identities(db_path, list(targets))
+                require_awake(Path(current["deployment"]["libraryUncRoot"]), current)
+                for logical_id, hashes in targets.items():
+                    mapping = torrent_mapper.auto_map(db_path, RUNTIME_DB, current, info_hashes=hashes,
+                                                      expected_anime_id=logical_id)
+                    if mapping.get("deferred"):
+                        raise ValueError("migration_busy")
+                    if mapping.get("seriesLayoutConflict"):
+                        raise ValueError("torrent_series_layout_conflict")
+                    runtime_catalog.publish_search_results(db_path, RUNTIME_DB, logical_id, identities[logical_id], hashes)
+                with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
+                    if not db.execute("SELECT 1 FROM runtime_torrent_work WHERE anime_id=? AND info_hash=?",
+                                      (owner, info_hash)).fetchone():
+                        raise ValueError("torrent_target_unverified")
+
+    def stage_uploaded_torrent(anime_id: int, raw: bytes, current: dict[str, Any]) -> dict[str, Any]:
+        from ..torrents.content_policy import require_allowed
+        from ..torrents.metainfo import inspect_bytes
+        from ..torrents.search_identity import SearchIdentity
+
+        require_allowed(db_path, anime_id)
+        manifest = inspect_bytes(raw, include_files=True)
+        scope = SearchIdentity(db_path, anime_id)
+        target = scope.verify(manifest["name"], [file["path"] for file in manifest["files"]],
+                              created=manifest["creationDateUtc"] or "", release_unit=manifest["releaseUnit"])
+        if target is None:
+            raise ValueError("torrent_upload_work_mismatch")
+        work = scope.works[target]
+        bgm_id, info_hash = int(work["bgm_id"]), manifest["infoHash"]
+        directory = STATE_DIR / "torrent-search" / str(bgm_id)
+        path = directory / f"user-{info_hash}.torrent"
+        with catalog_work_lock, DATABASE_MAINTENANCE_LOCK:
+            if directory.is_symlink() or path.is_symlink():
+                raise ValueError("torrent_upload_unavailable")
+            directory.mkdir(parents=True, exist_ok=True)
+            if not path.is_file():
+                temporary = path.with_suffix(".pending")
+                temporary.write_bytes(raw)
+                temporary.replace(path)
+            hashes = index_search_files(directory, [path])
+            matches = torrent_mapper.search_matches(RUNTIME_DB, scope, hashes)
+            if info_hash not in matches.get(target, set()):
+                raise ValueError("torrent_upload_unavailable")
+            runtime_catalog.publish_search_results(db_path, RUNTIME_DB, target, bgm_id, {info_hash}, identified={info_hash})
+            with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
+                db.row_factory = sqlite3.Row
+                candidate = next((row for row in runtime_catalog.torrents_for_anime(db, target, current, include_pending=True)
+                                  if row["infoHash"] == info_hash), None)
+        if not candidate or not (candidate["eligible"] or candidate["canOverride"]):
+            raise ValueError("torrent_upload_unavailable")
+        return {"animeId": target, "title": work["title_ja"], "candidate": candidate}
 
     def start_ani_rss_search(anime_id: int) -> bool:
         key = str(anime_id)
@@ -5260,13 +5505,13 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             result["placeholders"] = start_placeholders()
         return result
 
-    def submit_in_background(plan_id: str, plan_path: Path) -> None:
+    def submit_in_background(plan_id: str, plan_path: Path, *, wake_library: bool = False) -> None:
         audit_path = plans / f"{plan_id}.audit.json"
         environment = os.environ.copy()
-        secret_file = os.getenv("ANM_QBT_API_KEY_FILE") or os.getenv("ANM_QBITTORRENT_BOOTSTRAP_SECRET_FILE")
-        if not environment.get("ANM_QBT_API_KEY") and secret_file and Path(secret_file).is_file():
-            environment["ANM_QBT_API_KEY"] = Path(secret_file).read_text(encoding="utf-8").strip()
         try:
+            secret_file = os.getenv("ANM_QBT_API_KEY_FILE") or os.getenv("ANM_QBITTORRENT_BOOTSTRAP_SECRET_FILE")
+            if not environment.get("ANM_QBT_API_KEY") and secret_file and Path(secret_file).is_file():
+                environment["ANM_QBT_API_KEY"] = Path(secret_file).read_text(encoding="utf-8").strip()
             payload = json.loads(plan_path.read_text(encoding="utf-8"))
             from ..torrents.content_policy import require_plan_allowed
             require_plan_allowed(db_path,payload)
@@ -5274,10 +5519,25 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 command = [sys.executable, "-m", "animemachine.torrents.submit", str(plan_path), "--apply", "--audit-output", str(audit_path)]
                 if os.getenv("ANM_QBT_ALLOW_AUTH_BYPASS", "false").casefold() == "true":
                     command.append("--allow-auth-bypass")
-                completed = subprocess.run(command,
-                                           env=environment, text=True, capture_output=True, timeout=3600)
+                if wake_library:
+                    command.append("--wake-library-once")
+                with torrent_submission_lock:
+                    current = config_store.read()
+                    settings = current["components"]["downloadClient"]
+                    if (payload.get("qbtEndpoint") != settings["endpoint"] or payload.get("category") != settings["category"]
+                            or payload.get("qbtLibraryRoot") != current["deployment"]["qbtLibraryRoot"]
+                            or ("libraryRoot" in payload and payload["libraryRoot"] != current["deployment"]["libraryUncRoot"])):
+                        raise ValueError("download_settings_changed")
+                    with download_library_access(current, wake=wake_library), contextlib.closing(
+                            sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)) as db:
+                        db.row_factory = sqlite3.Row
+                        torrent_mapper.require_torrent_series_layout(db, current, payload["jobs"])
+                    completed = subprocess.run(command, env=environment, text=True, capture_output=True, timeout=3600)
                 if completed.returncode:
-                    raise RuntimeError((completed.stderr or completed.stdout or "submission worker failed")[-1000:])
+                    detail = completed.stderr.strip()
+                    if completed.returncode == 3 and re.fullmatch(r"qbittorrent_[a-z_]+|local_library_sleeping|download_plan_stale", detail):
+                        raise RuntimeError(detail)
+                    raise RuntimeError("torrent_submit_failed")
             current = config_store.read()
             remote_jobs = payload.get("aniRssJobs", [])
             if remote_jobs:
@@ -5286,16 +5546,26 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                         ani_rss.subscribe(db_path, str(job["resourceId"]), current,
                                           policy_override=job.get("policyOverride") is True)
             runtime_catalog.finish_plan_submission(db_path, plan_id, success=True)
-            if payload.get("jobs"):
-                refreshed = qbt_runtime.refresh(db_path, current["components"]["downloadClient"]["endpoint"],
-                                                current["components"]["downloadClient"]["category"])
-                completed_ids = [int(value) for value in refreshed.get("completedAnimeIds", [])]
-                if completed_ids:
-                    library_audit.audit(db_path, current, anime_ids=completed_ids, throttle=background_cooperate)
         except Exception as exc:
+            code = str(exc)
+            if not re.fullmatch(r"qbittorrent_[a-z_]+|download_[a-z_]+|local_library_sleeping|torrent_submit_failed|content_excluded|torrent_series_layout_conflict", code):
+                code = "torrent_submit_failed"
             retryable = not isinstance(exc, (ValueError, KeyError, TypeError, json.JSONDecodeError))
-            runtime_catalog.finish_plan_submission(
-                db_path, plan_id, success=False, error=f"{type(exc).__name__}: {exc}", retryable=retryable)
+            terminal = {"local_library_sleeping", "download_plan_stale", "qbittorrent_task_conflict"}
+            runtime_catalog.finish_plan_submission(db_path, plan_id, success=False, error=code,
+                                                   retryable=retryable and code not in terminal)
+            log_event("INFO" if code == "local_library_sleeping" else "WARNING", "download_submission_failed",
+                      planId=plan_id, error=code, errorType=type(exc).__name__)
+        else:
+            if payload.get("jobs"):
+                try:
+                    refreshed = qbt_runtime.refresh(db_path, current["components"]["downloadClient"]["endpoint"],
+                                                    current["components"]["downloadClient"]["category"], current)
+                    if refreshed.get("completedAnimeIds") and not wake_library:
+                        with DATABASE_MAINTENANCE_LOCK:
+                            library_audit.process_pending(db_path, current, throttle=background_cooperate)
+                except (ValueError, RuntimeError, OSError, sqlite3.Error, httpx.RequestError) as exc:
+                    log_event("INFO", "qbt_post_submission_refresh_deferred", planId=plan_id, errorType=type(exc).__name__)
         finally:
             with submission_guard_lock:
                 submission_reservations.pop(plan_id, None)
@@ -5365,7 +5635,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     str(getattr(self, "path", ""))).path == "/api/auth/session":
                 return
             rendered = fmt % args
-            rendered = re.sub(r"(/api/playback/(?:media|playlist)/)[^/?\s]+", r"\1[redacted]", rendered)
+            rendered = re.sub(r"(/api/playback/(?:media|playlist|item|started)/)[^/?\s]+", r"\1[redacted]", rendered)
             rendered = re.sub(r"(/api/managed-bangumi/)[^/?\s]+", r"\1[redacted]", rendered)
             print(f"[web] {self.address_string()} {rendered}", flush=True)
 
@@ -5683,8 +5953,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 self.send_error(HTTPStatus.NOT_FOUND, "media token expired or file unavailable")
                 return
             try:
-                with playback.open_authorized_media(
-                        path, config_store.read(), subtitle_anime_id=locator.subtitle_anime_id) as (stream, path, file_stat):
+                with media_tokens.open_local(token, config_store.read(), head_only=head_only) as (stream, path, file_stat):
                     start, end = 0, file_stat.st_size - 1
                     status = HTTPStatus.OK
                     requested = requested_header
@@ -5723,16 +5992,11 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     stream.seek(start)
                     remaining = length
                     while remaining:
-                        try:
-                            require_awake(path, config_store.read())
-                        except StorageSleepingError:
-                            self.close_connection = True
-                            playback_diagnostics.finish(token, "library-sleeping")
-                            return
                         chunk = stream.read(min(1024 * 1024, remaining))
                         if not chunk:
                             break
                         self.wfile.write(chunk)
+                        media_tokens.transferred(token, file_stat)
                         self.record_media_access(token)
                         remaining -= len(chunk)
                         playback_diagnostics.transfer(token, len(chunk))
@@ -5751,12 +6015,12 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 playback_diagnostics.finish(token, "error")
                 self.send_error(HTTPStatus.INTERNAL_SERVER_ERROR, "media file unavailable")
 
-        def read_json(self) -> dict[str, Any]:
+        def read_json(self, maximum: int = 1024 * 1024) -> dict[str, Any]:
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError as exc:
                 raise ValueError("invalid JSON body size") from exc
-            if length <= 0 or length > 1024 * 1024:
+            if length <= 0 or length > maximum:
                 raise ValueError("invalid JSON body size")
             previous_timeout = self.connection.gettimeout()
             self.connection.settimeout(15)
@@ -5901,7 +6165,8 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     hidden = set(auth_store.hidden_works(self.auth_session.user_id))
                     tracked = follow_store.snapshot(self.auth_session.user_id)
                     active = {row["bgmId"] for row in tracked if row["state"] != "cancelled"}
-                    payload = query_catalog(db_path, query, cfg, hidden_bgm_ids=hidden, followed_bgm_ids=active)
+                    with foreground_query():
+                        payload = query_catalog(db_path, query, cfg, hidden_bgm_ids=hidden, followed_bgm_ids=active)
                     for row in payload["items"]:
                         row["hidden"] = int(row["bgm_id"]) in hidden
                         row["follows"] = [record for record in tracked if record["bgmId"] == row["bgm_id"]
@@ -6006,6 +6271,41 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 with maintenance_lock:
                     self.json_response(dict(layout_preview_state))
                 return
+            if parsed.path == '/api/library/editions':
+                params=urllib.parse.parse_qs(parsed.query)
+                try:
+                    self.json_response(edition_review.review(db_path,config_store.read(),query=(params.get('q') or [''])[0],
+                                                             after=int((params.get('after') or ['0'])[0])))
+                except (ValueError,OSError,sqlite3.Error) as exc:
+                    self.json_response({'error':str(exc) if isinstance(exc,ValueError) else 'media_inventory_changed'},HTTPStatus.CONFLICT)
+                return
+            if parsed.path == '/api/library/review':
+                params = urllib.parse.parse_qs(parsed.query)
+                try:
+                    self.json_response(library_review.items(db_path, config_store.read(),
+                        kind=(params.get('kind') or ['matching'])[0], query=(params.get('q') or [''])[0],
+                        after=int((params.get('after') or ['0'])[0])))
+                except (ValueError, OSError, sqlite3.Error):
+                    self.json_response({'error': 'media_inventory_changed'}, HTTPStatus.CONFLICT)
+                return
+            if parsed.path == '/api/library/migration':
+                params=urllib.parse.parse_qs(parsed.query)
+                try:
+                    if params.get('suggest'):
+                        payload={'name':library_migration.suggested_name(db_path,config_store.read(),int(params['suggest'][0]))}
+                    elif params.get('browse')==['1']:
+                        payload=library_migration.browse(config_store.read(),(params.get('path') or [''])[0],
+                                                          offset=int((params.get('offset') or ['0'])[0]))
+                    elif params.get('planId'):
+                        payload=library_migration.public_plan(migration_store.get(params['planId'][0]),complete=params.get('export')==['1'])
+                    elif params.get('history')==['1']:
+                        payload={'items':migration_store.recent()}
+                    else:
+                        payload=migration_manager.snapshot()
+                    self.json_response(payload)
+                except (ValueError,OSError,sqlite3.Error) as exc:
+                    self.json_response({'error':str(exc) if isinstance(exc,(ValueError,StorageSleepingError)) else 'migration_io_failed'},HTTPStatus.CONFLICT)
+                return
             if parsed.path == "/api/watches":
                 params = urllib.parse.parse_qs(parsed.query)
                 cfg = config_store.read()
@@ -6023,7 +6323,8 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 with maintenance_lock:
                     jobs = json.loads(json.dumps(maintenance))
                     layout = dict(layout_preview_state)
-                payload = background_tasks.snapshot(jobs, archive_updater.status(), catalog_warmup.snapshot(), season_search.status(), layout)
+                payload = background_tasks.snapshot(jobs, archive_updater.status(), catalog_warmup.snapshot(), season_search.status(), layout,
+                                                    migration_manager.snapshot())
                 work_ids = {int(row['id'].split(':')[1]) for row in payload['items'] if ':' in row['id']}
                 if work_ids:
                     with contextlib.closing(sqlite3.connect(db_path,timeout=15)) as db:
@@ -6033,13 +6334,25 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     for row in payload['items']:
                         if ':' in row['id']:
                             row['title'] = titles.get(int(row['id'].split(':')[1]))
+                try:
+                    payload['planned'] = background_tasks.planned(db_path, config_store.read())
+                except sqlite3.Error as exc:
+                    # Keep running jobs visible without replacing damaged state.
+                    payload.update(planned=[], planningUnavailable=True)
+                    log_event('ERROR', 'background_schedule_unavailable', errorType=type(exc).__name__)
                 self.json_response(payload)
                 return
             if parsed.path == "/api/library/corrections":
                 try:
                     params = urllib.parse.parse_qs(parsed.query)
-                    self.json_response(media_corrections.folders(db_path, query=(params.get('q') or [''])[0],
-                        all_files=(params.get('all') or [''])[0] == '1', offset=int((params.get('offset') or ['0'])[0])))
+                    if params.get('batchHistory') == ['1']:
+                        result = correction_batch.history(db_path)
+                    elif params.get('batchId'):
+                        result = correction_batch.get(db_path, params['batchId'][0], full=params.get('export') == ['1'])
+                    else:
+                        result = media_corrections.folders(db_path, query=(params.get('q') or [''])[0],
+                            all_files=(params.get('all') or [''])[0] == '1', offset=int((params.get('offset') or ['0'])[0]))
+                    self.json_response(result)
                 except (ValueError, sqlite3.Error) as exc:
                     self.json_response({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
@@ -6054,6 +6367,17 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                         payload.update({key: progress[key] for key in ("sourcesDone", "sourcesTotal", "found", "saved", "failed") if key in progress})
                     except (OSError, ValueError):
                         pass
+                after = (urllib.parse.parse_qs(parsed.query).get("after") or [""])[0]
+                if after.isascii() and after.isdecimal() and len(after) < 10 and int(payload.get("revision", 0)) > int(after):
+                    try:
+                        with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                            db.row_factory = sqlite3.Row
+                            identity = db.execute("SELECT bgm_id FROM anime_work WHERE id=?", (int(key),)).fetchone()
+                            if identity and int(identity[0]) == payload.get("bgmId"):
+                                payload["torrents"] = runtime_catalog.torrents_for_anime(db, int(key), config_store.read(), include_pending=True)
+                    except sqlite3.Error:
+                        self.json_response({"error": "catalog_temporarily_busy"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                        return
                 self.json_response(payload)
                 return
             ani_rss_search_match = re.fullmatch(r"/api/anime/(\d+)/ani-rss/search", parsed.path)
@@ -6117,18 +6441,19 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     if not entries and not indexing and not source.startswith('ani-rss:'):
                         entries, versions = playback.inventory_snapshot(db_path, anime_id, cfg, source, edition)
                     remote_source = source.startswith("ani-rss:") or bool(entries and all(item.origin == "ani-rss" for item in entries))
+                    viewing_record={**viewing_store.get(self.auth_session.user_id, playback.viewing_identities(db_path, [anime_id])[anime_id]), "animeId": anime_id}
+                    requested_episode=(playback_params.get('episode') or [''])[0]
+                    page=playback.episode_page(entries,segment=(playback_params.get('segment') or [''])[0],
+                                               episode=float(requested_episode) if requested_episode else None,
+                                               resume=viewing_record.get('episode'))
                     self.json_response({
                         "available": bool(entries), "count": len(entries),
                         "editions": versions,
                         "librarySleeping": library_sleeping, 'indexing': indexing,
-                        "viewing": {**viewing_store.get(self.auth_session.user_id, playback.viewing_identities(db_path, [anime_id])[anime_id]), "animeId": anime_id},
+                        "viewing": viewing_record,
                         "sourceType": "ani-rss" if remote_source else "local",
                         "aniRssMediaPathState": playback.ani_rss_media_path_state(cfg) if remote_source else "not_applicable",
-                        "items": [
-                            {"index": index, "title": item.title, "episode": item.episode,
-                             "bytes": item.bytes, "origin": item.origin}
-                            for index, item in enumerate(entries, 1)
-                        ],
+                        **page,
                     })
                 except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
                     self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -6225,10 +6550,15 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                                                   **({"Retry-After": "1"} if queued else {})})
                 return
             if parsed.path == "/api/stats":
-                with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
-                    payload = dict(db.execute("SELECT key,value FROM metadata"))
-                payload["version"] = __version__
-                payload["runtime"] = runtime_catalog.runtime_stats(db_path)
+                try:
+                    with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+                        payload = dict(db.execute("SELECT key,value FROM metadata"))
+                    payload["version"] = __version__
+                    payload["runtime"] = runtime_catalog.runtime_stats(db_path)
+                except sqlite3.Error as exc:
+                    log_event("INFO", "catalog_stats_deferred", errorType=type(exc).__name__)
+                    self.json_response({"error": "catalog_temporarily_busy"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                    return
                 sync_file = Path(os.getenv("ANM_SYNC_STATUS_FILE", str(Path(os.getenv("ANM_STATE_DIR", "/Data/state")) / "sync-status.json")))
                 try:
                     payload["sync"] = json.loads(sync_file.read_text(encoding="utf-8")) if sync_file.is_file() else {"state": "idle", "phase": "idle"}
@@ -6243,6 +6573,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 self.json_response({"planPreview": True, "submissionAvailable": True,
                                     "submissionEnabled": effective_submission,
                                     "librarySleepClock": library_clock_info(),
+                                    "librarySleepPending": media_tokens.sleep_pending(config_store.read()),
                                     "configurationOverrides": override_values(config_store.read_persistent())
                                         if self.auth_session.role == 'admin' else {},
                                     "submissionMode": "stopped", "oneTaskPerInfohash": True,
@@ -6261,8 +6592,20 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 return
             plan_match = re.fullmatch(r"/api/plans/([0-9a-f]{32})", parsed.path)
             if plan_match:
-                plan = runtime_catalog.get_plan(db_path, plan_match.group(1))
+                status_only = urllib.parse.parse_qs(parsed.query).get("status") == ["1"]
+                plan = runtime_catalog.get_plan(db_path, plan_match.group(1), status_only=status_only)
                 self.json_response(plan or {"error": "not found"}, 200 if plan else 404)
+                return
+            torrent_downloads = re.fullmatch(r"/api/anime/(\d+)/torrent-downloads", parsed.path)
+            if torrent_downloads:
+                from ..torrents.submit import SubmissionError
+                try:
+                    items = download_tasks.live_for_anime(db_path, int(torrent_downloads.group(1)), config_store.read())
+                    self.json_response({"items": items})
+                except (ValueError, SubmissionError) as exc:
+                    self.json_response({"error": str(exc)}, HTTPStatus.SERVICE_UNAVAILABLE)
+                except (OSError, RuntimeError, sqlite3.Error):
+                    self.json_response({"error": "qbittorrent_request_failed"}, HTTPStatus.SERVICE_UNAVAILABLE)
                 return
             if parsed.path == "/api/config":
                 self.json_response(self.visible_config())
@@ -6302,9 +6645,11 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             try:
                 payload = self.read_json()
                 with SETTINGS_WRITE_LOCK:
+                    require_stable_library_config(payload)
+                    previous = config_store.read_persistent()
                     config_store.write(payload)
                 try:
-                    transport.reset()
+                    reset_changed_network(previous, payload)
                 except Exception as exc:
                     log_event("ERROR", "config_transport_reset_failed", error=f"{type(exc).__name__}: {exc}")
                 try:
@@ -6463,10 +6808,24 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 return
             if parsed.path == "/api/library/corrections":
                 try:
-                    result = media_corrections.update(db_path, self.read_json())
+                    request = self.read_json()
+                    if request.get('action') == 'batch_preview':
+                        result = correction_batch.preview(db_path, request)
+                    elif request.get('action') in {'batch_apply', 'batch_undo'}:
+                        result = correction_batch.apply(db_path, request, undo=request['action'] == 'batch_undo')
+                    elif request.get('action'):
+                        raise ValueError('invalid_media_correction')
+                    else:
+                        result = media_corrections.update(db_path, request)
                     self.json_response(result)
                 except (ValueError, sqlite3.Error) as exc:
                     self.json_response({'error': str(exc)}, HTTPStatus.CONFLICT)
+                return
+            if parsed.path == '/api/library/editions':
+                try:
+                    self.json_response(edition_review.propose(db_path, config_store.read(), self.read_json()))
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    self.json_response({'error': str(exc) if isinstance(exc, ValueError) else 'media_inventory_changed'}, HTTPStatus.CONFLICT)
                 return
             if parsed.path == "/api/backup/preview":
                 previous_timeout = self.connection.gettimeout()
@@ -6506,7 +6865,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     elif key == 'season':
                         job = season_search.status()
                         result = season_search.start(job['from'],job['to'],config_store.read()['ui']['language'],
-                                                     synchronize=bool(job.get('synchronize')))
+                                                     synchronize=bool(job.get('synchronize')),continuing=bool(job.get('continuing')))
                     elif isinstance(key,str) and re.fullmatch(r'(torrentSearch|aniRssSearch):[0-9]+',key):
                         kind,identity = key.split(':',1)
                         result = (start_torrent_search if kind=='torrentSearch' else start_ani_rss_search)(int(identity))
@@ -6518,7 +6877,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 except (ValueError,KeyError,TypeError,RuntimeError,sqlite3.Error) as exc:
                     self.json_response({'error':str(exc)}, HTTPStatus.CONFLICT)
                 return
-            if parsed.path in {"/api/library/placeholders", "/api/library/layout-preview"}:
+            if parsed.path in {"/api/library/placeholders", "/api/library/layout-preview", "/api/library/migration"}:
                 if catalog_bootstrap.metadata(db_path).get("catalog_scope") == "season":
                     self.json_response({"error": "catalog_metadata_preparing"}, HTTPStatus.CONFLICT)
                     return
@@ -6754,7 +7113,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                         raise ValueError("JSON object required")
                     started = season_search.start(str(request.get("from") or ""), str(request.get("to") or ""),
                                                   str(request.get("language") or "zh-Hans"),
-                                                  synchronize=request.get("synchronize") is True)
+                                                  synchronize=request.get("synchronize") is True,continuing=request.get('continuing') is True)
                     self.json_response({"started": started, **season_search.status()},
                                        HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT)
                 except (ValueError, OSError) as exc:
@@ -6793,9 +7152,13 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     request = self.read_json() if self.headers.get("Content-Length", "0") != "0" else {}
                     if not isinstance(request, dict) or not isinstance(request.get("policyOverride", False), bool):
                         raise ValueError("policyOverride must be boolean")
+                    expected_bgm_id = request.get("expectedBgmId")
+                    if expected_bgm_id is not None and (type(expected_bgm_id) is not int or expected_bgm_id < 1):
+                        raise ValueError("expectedBgmId must be a positive integer")
                     with ani_rss_user_operation():
                         result = ani_rss.subscribe(db_path, subscribe_match.group(1), config_store.read(),
-                                                  policy_override=request.get("policyOverride") is True)
+                                                  policy_override=request.get("policyOverride") is True,
+                                                  expected_bgm_id=expected_bgm_id)
                     self.json_response(result, HTTPStatus.ACCEPTED)
                 except (ValueError, RuntimeError, OSError, urllib.error.URLError, sqlite3.Error) as exc:
                     self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -6836,6 +7199,35 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     result = ani_rss.sync(db_path, config_store.read())
                 self.json_response(result, 200 if result.get("state") == "ready" else HTTPStatus.BAD_GATEWAY)
                 return
+            torrent_upload_match = re.fullmatch(r"/api/anime/(\d+)/torrents/upload", parsed.path)
+            if torrent_upload_match:
+                from ..torrents.metainfo import BencodeError, MAX_TORRENT_BYTES
+                current = config_store.read()
+                if not submission_is_enabled():
+                    self.json_response({"error": "torrent_upload_unavailable"}, HTTPStatus.FORBIDDEN)
+                    return
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    if self.headers.get("Transfer-Encoding") or self.headers.get_content_type() != "application/x-bittorrent":
+                        raise ValueError("torrent_upload_invalid")
+                    size = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < size <= MAX_TORRENT_BYTES:
+                        raise ValueError("torrent_upload_invalid")
+                    self.connection.settimeout(15)
+                    raw = self.rfile.read(size)
+                    if len(raw) != size:
+                        raise ValueError("torrent_upload_invalid")
+                    result = stage_uploaded_torrent(int(torrent_upload_match.group(1)), raw, current)
+                    self.json_response(result, HTTPStatus.CREATED)
+                except BencodeError:
+                    self.json_response({"error": "torrent_upload_invalid"}, HTTPStatus.BAD_REQUEST)
+                except ValueError as exc:
+                    self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError):
+                    self.json_response({"error": "torrent_upload_unavailable"}, HTTPStatus.CONFLICT)
+                finally:
+                    self.connection.settimeout(previous_timeout)
+                return
             torrent_search_match = re.fullmatch(r"/api/anime/(\d+)/torrents/search", parsed.path)
             if torrent_search_match:
                 key_file = os.getenv("ANM_QBT_API_KEY_FILE", "").strip()
@@ -6846,8 +7238,10 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 anime_id = int(torrent_search_match.group(1))
                 try:
                     started = start_torrent_search(anime_id)
-                except ValueError:
-                    self.json_response({"error": "anime not found"}, HTTPStatus.NOT_FOUND)
+                except ValueError as exc:
+                    excluded = str(exc) == "content_excluded"
+                    self.json_response({"error": "content_excluded" if excluded else "anime not found"},
+                                       HTTPStatus.BAD_REQUEST if excluded else HTTPStatus.NOT_FOUND)
                     return
                 except sqlite3.Error:
                     self.json_response({"error": "catalog_storage_unavailable"}, HTTPStatus.SERVICE_UNAVAILABLE)
@@ -6915,13 +7309,31 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             if parsed.path == "/api/plans":
                 try:
                     request = self.read_json()
+                    wake_library = request.pop("wakeLibrary", False)
+                    if not isinstance(wake_library, bool):
+                        raise ValueError("wakeLibrary must be boolean")
                     current = config_store.read()
                     local_request, remote_jobs = ani_rss.partition_plan(db_path, request, current)
                     if local_request.get("animeIds") and catalog_bootstrap.metadata(db_path).get("catalog_scope") == "season":
                         raise ValueError("catalog_metadata_preparing")
                     skipped_works = local_request.pop("_skippedWorks", [])
-                    plan = (runtime_catalog.create_plan(db_path, current, local_request, plan_dir)
-                            if local_request.get("animeIds") else None)
+                    plan = None
+                    local_ids = local_request.get("animeIds") or []
+                    if local_ids:
+                        try:
+                            with download_library_access(current, wake=wake_library):
+                                prepare_torrent_targets(local_request, current)
+                                plan = runtime_catalog.create_plan(db_path, current, local_request, plan_dir)
+                        except StorageSleepingError:
+                            if not remote_jobs:
+                                raise
+                            with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db:
+                                db.row_factory = sqlite3.Row
+                                for anime_id in local_ids:
+                                    work = db.execute("SELECT id,title_ja,title_zh_hans,title_en FROM anime_work WHERE id=?",
+                                                      (anime_id,)).fetchone()
+                                    skipped_works.append({**(dict(work) if work else {"id": anime_id}),
+                                                          "reason": "local_library_sleeping"})
                     plan = ani_rss.attach_plan(db_path, plan, request, remote_jobs, plan_dir)
                     plan["skippedWorks"] = skipped_works
                     self.json_response(plan, HTTPStatus.CREATED)
@@ -6981,6 +7393,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     }
                     # Complete all validation and the rollback-safe commit under one write gate.
                     with SETTINGS_WRITE_LOCK:
+                        require_stable_library_config(draft)
                         config_store.validate_for_write(draft)
                         had_persistent_config = config_store.path.is_file()
                         previous = config_store.read_persistent()
@@ -7011,7 +7424,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     except (OSError, ValueError) as exc:
                         log_event("WARNING", "collector_settings_refresh_deferred", errorType=type(exc).__name__)
                     try:
-                        transport.reset()
+                        reset_changed_network(previous, draft)
                     except Exception as exc:
                         log_event("ERROR", "settings_transport_reset_failed", error=f"{type(exc).__name__}: {exc}")
                     try:
@@ -7132,6 +7545,16 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                     threading.Thread(target=preview_worker, daemon=True, name="anm-layout-preview").start()
                 self.json_response({"started": started}, HTTPStatus.ACCEPTED)
                 return
+            if parsed.path == '/api/library/migration':
+                try:
+                    request=self.read_json(4 * 1024 * 1024)
+                    if not isinstance(request,dict):
+                        raise ValueError('migration_invalid_mapping')
+                    started=migration_manager.start(request)
+                    self.json_response({'started':started},HTTPStatus.ACCEPTED if started else HTTPStatus.CONFLICT)
+                except (ValueError,OSError,sqlite3.Error) as exc:
+                    self.json_response({'error':str(exc) if isinstance(exc,(ValueError,StorageSleepingError)) else 'migration_io_failed'},HTTPStatus.CONFLICT)
+                return
             restore_match = re.fullmatch(r"/api/history/(\d+)/restore", parsed.path)
             if restore_match:
                 try:
@@ -7146,6 +7569,50 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     self.json_response({"error": str(exc)}, HTTPStatus.CONFLICT)
                 return
+            if parsed.path == "/api/torrent-downloads/start":
+                from ..torrents.submit import SubmissionError
+                if not submission_is_enabled():
+                    self.json_response({"error": "submission_disabled"}, HTTPStatus.FORBIDDEN)
+                    return
+                reservation = f"start:{secrets.token_hex(16)}"
+                try:
+                    request = self.read_json()
+                    hashes, wake = request.get("hashes"), request.get("wakeLibrary", False)
+                    if (not isinstance(wake, bool) or not isinstance(hashes, list) or not 0 < len(hashes) <= 4096
+                            or any(not isinstance(key, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", key) for key in hashes)):
+                        raise ValueError("torrent_start_selection_invalid")
+                    current = config_store.read()
+                    root = Path(current["deployment"]["libraryUncRoot"])
+                    if not torrent_submission_lock.acquire(timeout=2):
+                        raise ValueError("torrent_start_busy")
+                    try:
+                        with download_library_access(current, wake=wake), library_migration.scan_reservation(root, db_path) as acquired:
+                            if not acquired:
+                                raise ValueError("torrent_start_busy")
+
+                            def authorize_start(jobs: list[dict[str, Any]]) -> None:
+                                library_migration.read_checkpoint()
+                                latest = config_store.read()
+                                if any(latest.get(key) != current.get(key) for key in ("deployment", "library", "components")):
+                                    raise ValueError("download_settings_changed")
+                                require_awake(root, current)
+                                if status_for_path(root, require_write=True, timeout=4.0, config=current).state != AVAILABLE:
+                                    raise ValueError("local_library_unavailable")
+                                with submission_guard_lock:
+                                    reserve_submission_space(reservation, {"jobs": jobs})
+
+                            items = download_tasks.start(db_path, list(dict.fromkeys(hashes)), current, authorize_start)
+                    finally:
+                        with submission_guard_lock:
+                            submission_reservations.pop(reservation, None)
+                        torrent_submission_lock.release()
+                    self.json_response({"items": items})
+                except (ValueError, StorageSleepingError, SubmissionError) as exc:
+                    self.json_response({"error": str(exc)}, HTTPStatus.CONFLICT)
+                except (OSError, RuntimeError, sqlite3.Error) as exc:
+                    log_event("WARNING", "download_start_failed", errorType=type(exc).__name__)
+                    self.json_response({"error": "torrent_start_unconfirmed"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                return
             submit_match = re.fullmatch(r"/api/plans/([0-9a-f]{32})/submit", parsed.path)
             if submit_match:
                 if not submission_is_enabled():
@@ -7155,6 +7622,9 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                         request = self.read_json()
                         if request.get("confirmStopped") is not True:
                             raise ValueError("confirmStopped=true is required")
+                        wake_library = request.get("wakeLibrary", False)
+                        if not isinstance(wake_library, bool):
+                            raise ValueError("wakeLibrary must be boolean")
                         plan_id = submit_match.group(1)
                         plan_path = plans / f"{plan_id}.approved.json"
                         with submission_guard_lock:
@@ -7165,13 +7635,15 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
                             require_plan_allowed(db_path,plan)
                             if plan.get("jobs") and catalog_bootstrap.metadata(db_path).get("catalog_scope") == "season":
                                 raise ValueError("catalog_metadata_preparing")
-                            reserve_submission_space(plan_id, plan)
+                            with download_library_access(config_store.read(), wake=wake_library):
+                                reserve_submission_space(plan_id, plan)
                             try:
                                 runtime_catalog.stage_plan_submission(db_path, plan_id, plan_path)
                             except Exception:
                                 submission_reservations.pop(plan_id, None)
                                 raise
-                        threading.Thread(target=submit_in_background, args=(plan_id, plan_path), daemon=True).start()
+                        threading.Thread(target=submit_in_background, args=(plan_id, plan_path),
+                                         kwargs={"wake_library": wake_library}, daemon=True).start()
                         self.json_response({"planId": plan_id, "state": "submitting", "defaultStartMode": "stopped"}, HTTPStatus.ACCEPTED)
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         self.json_response({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
@@ -7217,7 +7689,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
             return follows.check_one(follow_store, db_path, config_store.read(), enabled_users=owners,
                                      can_submit=submission_is_enabled, owner_enabled=lambda owner: owner in enabled_owners(),
                                      operation=follow_operation,
-                                     schedule_torrent=None if network_connectivity.is_offline() else start_torrent_search)
+                                     schedule_torrent=None if network_connectivity.is_offline() else lambda identity:start_torrent_search(identity,manual=False))
         except (OSError, ValueError, RuntimeError, sqlite3.Error, httpx.HTTPError) as exc:
             log_event('WARNING', 'release_follow_check_failed', errorType=type(exc).__name__)
             return False
@@ -7233,6 +7705,7 @@ def make_handler(db_path: Path, config_store: ConfigStore, *, submission_enabled
     Handler.catalog_warmup = catalog_warmup
     Handler.background_budget = background_budget
     Handler.set_runtime_health = staticmethod(set_runtime_health)
+    Handler.report_ani_rss_refresh = staticmethod(report_ani_rss_refresh)
     Handler.recover_interrupted_submissions = staticmethod(recover_interrupted_submissions)
     Handler.recover_interrupted_maintenance = staticmethod(recover_interrupted_maintenance)
     Handler.archive_update_tick = staticmethod(archive_updater.tick)
@@ -7493,14 +7966,10 @@ def _monitor_qbt(db_path: Path, config_store: ConfigStore, stop: threading.Event
                 if not enabled or not qbt_runtime.configured(current):
                     set_health("qbittorrent", status="normal", detail="disabled" if not enabled else "not_configured")
                 elif time.monotonic() >= retry_at:
-                    refreshed = qbt_runtime.refresh(db_path, str(settings["endpoint"]), str(settings.get("category") or "anm"))
+                    refreshed = qbt_runtime.refresh(db_path, str(settings["endpoint"]), str(settings.get("category") or "anm"), current)
                     failures = 0
+                    retry_at = time.monotonic() + (60 if refreshed.get('downloading') or refreshed.get('queued') else 300)
                     set_health("qbittorrent", status="normal", detail="ready")
-                    completed_ids = [int(value) for value in refreshed.get("completedAnimeIds", [])]
-                    if completed_ids:
-                        with DATABASE_MAINTENANCE_LOCK:
-                            library_audit.audit(db_path, current, anime_ids=completed_ids,
-                                                throttle=lambda: time.sleep(0.08))
         except Exception as exc:
             failures += 1
             now = time.monotonic()
@@ -7509,6 +7978,13 @@ def _monitor_qbt(db_path: Path, config_store: ConfigStore, stop: threading.Event
             if failures == 1 or now - last_warning >= 300.0:
                 log_event("WARNING", "qbt_state_refresh_failed", error=f"{type(exc).__name__}: {exc}")
                 last_warning = now
+        try:
+            if ready is None or ready.is_set():
+                with DATABASE_MAINTENANCE_LOCK:
+                    library_audit.process_pending(db_path, config_store.read(), throttle=lambda: time.sleep(0.08))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if not background.database_busy(exc) and not isinstance(exc, StorageSleepingError):
+                log_event('WARNING', 'media_scan_deferred', errorType=type(exc).__name__)
         if stop.wait(10):
             break
 
@@ -7569,13 +8045,11 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
     def monitor_network() -> None:
         last_prewarm = 0.0
         last_probe = 0.0
-        interactive_probe_defer = min(120.0, network_connectivity.MAX_FAILED_PROBE_GAP_SECONDS * .65)
         while not stop_monitor.is_set() and not restart_requested.is_set():
             try:
                 now = time.monotonic()
                 offline = network_connectivity.is_offline()
-                interactive = bool(handler.background_budget.snapshot().get("interactive"))
-                should_probe = offline or not interactive or now - last_probe >= interactive_probe_defer
+                should_probe = network_connectivity.probe_due(last_probe,now=now)
                 if should_probe:
                     current = config_store.read()
                     probe_started = time.monotonic()
@@ -7594,7 +8068,7 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                     image_fetcher.set_network_state(
                         offline=confirmed_offline, suppress_learning=not network_connectivity.failure_learning_allowed())
                     if online and not confirmed_offline and (
-                        bool(state.get("recovered")) or now - last_prewarm >= 15 * 60
+                        bool(state.get("recovered")) or not last_prewarm
                     ):
                         with handler.background_budget.lease("network", stop_event=stop_monitor) as allowed:
                             if allowed and not network_connectivity.is_offline():
@@ -7644,13 +8118,15 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                         try:
                             external_library.scan(db_path, [item], config=settings)
                         except (OSError, ValueError, sqlite3.Error) as exc:
-                            log_event('WARNING', 'media_scan_deferred', errorType=type(exc).__name__)
+                            if not background.database_busy(exc) and not isinstance(exc, StorageSleepingError):
+                                log_event('WARNING', 'media_scan_deferred', errorType=type(exc).__name__)
                     jobs[key] = threading.Thread(target=scan_media, daemon=True, name='anm-media-inventory')
                     jobs[key].start()
                 jobs = {key: job for key, job in jobs.items() if job.is_alive()}
                 offset += 1
             except (OSError, ValueError, sqlite3.Error) as exc:
-                log_event('WARNING', 'media_scan_deferred', errorType=type(exc).__name__)
+                if not background.database_busy(exc) and not isinstance(exc, StorageSleepingError):
+                    log_event('WARNING', 'media_scan_deferred', errorType=type(exc).__name__)
             if stop_monitor.wait(10):
                 break
 
@@ -7679,6 +8155,8 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
         next_resource_scan_at = 0.0
         resource_scan_epoch = 0
         reconciled_catalog: tuple[Any, ...] | None = None
+        resource_scan_lock = threading.Lock()
+        resource_interval = 60.0
 
         def start_resource_scan(current: dict[str, Any]) -> bool:
             nonlocal resource_scan_thread, next_resource_scan_at
@@ -7689,7 +8167,6 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
             def run() -> None:
                 nonlocal next_resource_scan_at
                 try:
-                    scan_started_at = time.monotonic()
                     result = ani_rss.refresh_background_resources(
                         db_path, current, stop_event=stop_monitor, abort_event=ANI_RSS_USER_ACTIVITY,
                         before_work=handler.check_follows)
@@ -7697,20 +8174,16 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                     # shared lease is busy, keep this pass due so the scheduler
                     # retries after the previous scan finishes instead of losing a
                     # whole poll interval.
-                    if result.get("started") and scan_epoch == resource_scan_epoch:
-                        poll_minutes = max(5, int(
-                            current.get("components", {}).get("discovery", {}).get("pollMinutes", 30)))
-                        retry_minutes = min(poll_minutes, 5) if result.get("failed") else poll_minutes
-                        next_resource_scan_at = scan_started_at + retry_minutes * 60.0
-                    if result.get("started") and (result.get("refreshed") or result.get("failed")):
-                        log_event("INFO" if not result.get("failed") else "WARNING",
-                                  "ani_rss_resource_refresh_complete",
-                                  refreshed=int(result.get("refreshed", 0)),
-                                  failed=int(result.get("failed", 0)))
-                except (OSError, ValueError, RuntimeError, sqlite3.Error, urllib.error.URLError):
-                    # Optional discovery must never affect the API snapshot, local
-                    # Torrent planning, image fallback, or Web availability.
-                    log_event("WARNING", "ani_rss_resource_refresh_failed")
+                except (OSError, ValueError, RuntimeError, sqlite3.Error, httpx.HTTPError) as exc:
+                    if background.database_busy(exc):
+                        return
+                    result = {"started": True, "failed": 1, "errorType": type(exc).__name__}
+                with resource_scan_lock:
+                    if scan_epoch != resource_scan_epoch or not result.get("started"):
+                        return
+                    next_resource_scan_at = time.monotonic() + resource_interval
+                    handler.report_ani_rss_refresh(failed=bool(result.get("failed")), refreshed=bool(result.get("refreshed")),
+                                                   next_check=time.time() + resource_interval, error_type=result.get("errorType"))
 
             resource_scan_thread = threading.Thread(
                 target=run, daemon=True, name="anm-ani-rss-resource-refresh")
@@ -7728,16 +8201,20 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                 if catalog_stamp != reconciled_catalog:
                     if ANI_RSS_OPERATION_LOCK.acquire(blocking=False):
                         try:
-                            ani_rss.reconcile_cached_resources(db_path)
-                            reconciled_catalog = catalog_stamp
+                            background.refresh_catalog_policy(db_path)
+                            reconciled = ani_rss.reconcile_cached_resources(db_path,
+                                can_continue=lambda: not stop_monitor.is_set() and not handler.background_budget.interactive())
+                            if reconciled.get('complete', True):
+                                reconciled_catalog = catalog_stamp
                         finally:
                             ANI_RSS_OPERATION_LOCK.release()
                 ani_rss.refresh_resource_policy(db_path, current)
                 settings = current.get("components", {}).get("aniRss", {}) or {}
                 interval = min(60.0, max(15.0, float(settings.get("syncMinutes", 30)) * 15.0))
                 if managed_network_changed.is_set():
-                    next_resource_scan_at = 0.0
-                    resource_scan_epoch += 1
+                    with resource_scan_lock:
+                        next_resource_scan_at = 0.0
+                        resource_scan_epoch += 1
                     managed_network_changed.clear()
                 result: dict[str, Any] | None = None
                 if ani_rss.sync_due(db_path, current) and not ANI_RSS_USER_ACTIVITY.is_set():
@@ -7747,7 +8224,7 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                         try:
                             if (not stop_monitor.is_set() and not ANI_RSS_USER_ACTIVITY.is_set()
                                     and ani_rss.sync_due(db_path, current)):
-                                result = ani_rss.sync(db_path, current, abort_event=ANI_RSS_USER_ACTIVITY)
+                                result = ani_rss.sync(db_path, current, abort_event=ANI_RSS_USER_ACTIVITY, targeted_media=True)
                         finally:
                             ANI_RSS_OPERATION_LOCK.release()
                 if result and result.get("resourceRefreshRequired"):
@@ -7757,8 +8234,10 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                     # for a stale cadence deadline from the previous instance. An
                     # older in-flight scan cannot advance this new generation's
                     # deadline when it eventually returns.
-                    resource_scan_epoch += 1
-                    next_resource_scan_at = 0.0
+                    with resource_scan_lock:
+                        resource_scan_epoch += 1
+                        next_resource_scan_at = 0.0
+                        handler.report_ani_rss_refresh(reset=True)
                 if result and result.get("state") == "ready":
                     log_event("INFO", "ani_rss_sync_complete",
                               subscriptions=int(result.get("subscriptions", 0)),
@@ -7784,11 +8263,16 @@ def serve(db_path: Path, host: str, port: int, config_path: Path = DEFAULT_CONFI
                     if (ani_rss.state_available(ani_state)
                             and str(ani_state.get("effective_mode") or "manual") in {"prefer", "fallback"}):
                         start_resource_scan(current)
+                    elif not ani_state.get("credentialConfigured") or settings.get("mode", "manual") == "manual":
+                        handler.report_ani_rss_refresh(reset=True)
+                    else:
+                        handler.report_ani_rss_refresh()
 
             except Exception as exc:
                 # Ani-RSS is optional: a dead/misconfigured endpoint must never
                 # block the Web server, image fallback, torrent scans or playback.
-                log_event("WARNING", "ani_rss_sync_failed", errorType=type(exc).__name__)
+                if not background.database_busy(exc):
+                    log_event("WARNING", "ani_rss_sync_failed", errorType=type(exc).__name__)
             if stop_monitor.wait(interval):
                 break
 

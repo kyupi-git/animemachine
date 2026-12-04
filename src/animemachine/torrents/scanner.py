@@ -112,7 +112,11 @@ def main():
     ap.add_argument("--commit-every",type=int,default=100)
     ap.add_argument("--progress-file",type=Path)
     ap.add_argument("--name-query",action="append",default=[],help="targeted filename fragment; repeatable")
+    ap.add_argument("--search-cache", action="store_true", help="index only a title's local candidate cache")
+    ap.add_argument("--search-file", action="append", default=[], help="process one named search-cache file")
     a=ap.parse_args(); root=a.root.absolute()
+    if a.search_file and (not a.search_cache or any(Path(name).name != name or not name.lower().endswith('.torrent') for name in a.search_file)):
+        ap.error("search file must be a .torrent filename inside the search cache")
     storage = status_for_path(root, timeout=4.0)
     if storage.state != AVAILABLE:
         publish_progress(a.progress_file, "pool_unavailable", {"state": storage.state}, complete=True)
@@ -148,7 +152,10 @@ def main():
     def candidates():
         nonlocal last_publish, scan_complete
         try:
-            for path in _iter_torrents_complete(root):
+            files = (root / name for name in a.search_file) if a.search_file else _iter_torrents_complete(root)
+            for path in files:
+                if a.search_file and (path.is_symlink() or not path.is_file()):
+                    continue
                 if name_queries and not any(value in path.stem.casefold() for value in name_queries):
                     continue
                 if a.limit and stats["discovered"]>=a.limit: break
@@ -194,11 +201,30 @@ def main():
         try:
             if parse_error: raise ValueError(parse_error)
             h=r["infoHash"].lower()
+            if a.search_cache and r.get("rejectReasons") and set(r["rejectReasons"]) <= {"SourceClassDisabled", "ResolutionDisabled"}:
+                # Search and uploads retain verified preference exceptions. The
+                # current preference policy is enforced at candidate selection.
+                r["eligibility"] = "candidate"
+            if a.search_cache and db.execute("""SELECT 1 FROM torrent t JOIN torrent_source s
+                ON s.source_path=t.torrent_path AND s.info_hash=t.info_hash
+                WHERE t.info_hash=? AND t.metadata_state='available' AND t.torrent_path<>?
+                  AND s.presence_state='present'""", (h,source)).fetchone():
+                db.execute("""INSERT INTO torrent_source(source_path,size,mtime_ns,info_hash,presence_state,last_seen_at,parse_error)
+                    VALUES(?,?,?,?,'present',?,NULL)
+                    ON CONFLICT(source_path) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,
+                    info_hash=excluded.info_hash,presence_state='present',last_seen_at=excluded.last_seen_at,parse_error=NULL""",
+                    (source,size,mtime_ns,h,stamp))
+                stats["parsed"]+=1
+                if (stats["parsed"]+stats["errors"])%commit_every==0:
+                    db.commit()
+                continue
             manifest=hashlib.sha256(json.dumps(r["files"],ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
             reason=json.dumps(r.get("rejectReasons",[]),ensure_ascii=False,separators=(",",":"))
             db.execute("""INSERT INTO torrent(info_hash,torrent_path,torrent_bytes,mtime_utc,manifest_sha256,source_class,effective_group,language_hint,scan_state,scan_reason,info_name,title_state,file_count,total_bytes,indexed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,'unmapped',?,?,?) ON CONFLICT(info_hash) DO UPDATE SET torrent_path=excluded.torrent_path,torrent_bytes=excluded.torrent_bytes,mtime_utc=excluded.mtime_utc,manifest_sha256=excluded.manifest_sha256,source_class=excluded.source_class,effective_group=excluded.effective_group,language_hint=excluded.language_hint,scan_state=excluded.scan_state,scan_reason=excluded.scan_reason,info_name=excluded.info_name,file_count=excluded.file_count,total_bytes=excluded.total_bytes,indexed_at=excluded.indexed_at""",
               (h,source,r["torrentBytes"],r["mtimeUtc"],manifest,r["sourceClass"],r.get("resourceGroup"),r["subtitleLanguageHint"],r["eligibility"],reason,r["name"],r["fileCount"],r["totalBytes"],stamp))
             db.execute("UPDATE torrent SET torrent_created_at=?,created_by=?,release_flags_json=?,collection_hint=?,video_height=?,video_scan=?,bit_depth=?,release_unit=?,volume_sequence_json=?,episode_sequence_json=? WHERE info_hash=?",(r.get("creationDateUtc"),r.get("createdBy"),json.dumps(r.get("releaseFlags",[]),ensure_ascii=False),1 if r.get("collectionHint") else 0,r.get("videoHeight"),r.get("videoScan"),r.get("bitDepth"),r.get("releaseUnit","unknown"),json.dumps(r.get("volumeSequence",[])),json.dumps(r.get("episodeSequence",[])),h))
+            if a.search_cache:
+                db.execute("UPDATE torrent SET metadata_state='available' WHERE info_hash=?", (h,))
             db.execute("DELETE FROM torrent_manifest_file WHERE info_hash=?",(h,))
             db.executemany("INSERT INTO torrent_manifest_file(info_hash,file_index,source_path,length) VALUES(?,?,?,?)",((h,int(item["index"]),item["path"],int(item["length"])) for item in r["files"]))
             prior_resolution=db.execute("SELECT disposition,proposal_evidence_json FROM torrent_resolution WHERE info_hash=?",(h,)).fetchone()
@@ -219,7 +245,7 @@ def main():
         if (stats["parsed"]+stats["errors"])%commit_every==0: db.commit()
        publish_progress(a.progress_file,"pool_parse",stats); last_publish=time.monotonic()
     publish_progress(a.progress_file,"pool_reconcile",stats)
-    if scan_complete and not a.limit and not targeted:
+    if scan_complete and not a.limit and not targeted and not a.search_cache:
         for r in db.execute("SELECT source_path FROM torrent_source WHERE presence_state!='missing'"):
             source_path = _source_identity(os.path.abspath(str(r["source_path"])))
             root_identity = _source_identity(str(root))
@@ -240,7 +266,8 @@ def main():
             WHERE COALESCE(asset_kind,'torrent')='torrent' AND metadata_state!='available'
               AND EXISTS(SELECT 1 FROM torrent_source s WHERE s.info_hash=torrent.info_hash AND s.presence_state='present')""", (stamp,))
         _repair_primary_source_paths(db, stamp)
-    db.execute(
+    if not a.search_cache:
+      db.execute(
         """INSERT OR IGNORE INTO torrent_resolution(info_hash,disposition,review_reason_text,manual_action,user_note,proposal_evidence_json,updated_at)
            SELECT info_hash,'hard_reject',COALESCE(scan_reason,''),'pending','',?,? FROM torrent WHERE scan_state='reject'""",
         (json.dumps({"owner": "source_classifier", "policyFingerprint": policy_fingerprint}, ensure_ascii=False), stamp),
@@ -249,9 +276,12 @@ def main():
     # First-ever warm-up is safe because every remaining source is new; legacy
     # fingerprint migration is also safe because only non-classifier fields
     # were removed from the digest.
-    if scan_complete and ((not a.limit and not targeted) or not prior_policy or legacy_migrated):
+    if not a.search_cache and scan_complete and ((not a.limit and not targeted) or not prior_policy or legacy_migrated):
         db.execute("INSERT INTO catalog_meta(key,value,updated_at) VALUES('torrent_classification_policy',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at",(policy_fingerprint,stamp))
     db.commit()
+    if a.search_cache:
+        db.close()
+        return 3 if not scan_complete else 2 if stats["errors"] else 0
     queue=[dict(r) for r in db.execute("""SELECT t.info_hash infoHash,t.info_name infoName,t.torrent_path torrentPath,t.source_class sourceClass,t.effective_group effectiveGroup,t.language_hint languageHint,t.file_count fileCount,t.total_bytes totalBytes,t.scan_state scanState,t.scan_reason scanReason FROM torrent t WHERE t.scan_state!='reject' AND COALESCE(t.title_state,'unmapped')='unmapped' AND NOT EXISTS(SELECT 1 FROM torrent_work tw WHERE tw.info_hash=t.info_hash AND tw.mapping_state='verified') ORDER BY COALESCE(t.info_name,t.torrent_path),t.info_hash""")]
     counts={r["scan_state"]:r["n"] for r in db.execute("SELECT scan_state,COUNT(*) n FROM torrent GROUP BY scan_state")}
     review_count=db.execute("SELECT COUNT(*) FROM title_review tr JOIN torrent t ON t.info_hash=tr.info_hash WHERE t.scan_state!='reject' AND t.title_state='review'").fetchone()[0]

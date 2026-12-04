@@ -7,9 +7,28 @@ import contextlib
 from pathlib import Path
 
 from animemachine.catalog import relation_graph
+from animemachine.torrents.mapper import relation_component
 
 
 class RelationGraphTests(unittest.TestCase):
+    def test_cross_series_spinoff_does_not_join_library_folders(self) -> None:
+        with contextlib.closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript("""
+            CREATE TABLE metadata(key TEXT PRIMARY KEY,value TEXT);
+            CREATE TABLE anime_work(id INTEGER PRIMARY KEY,bgm_id INTEGER,start_month TEXT);
+            CREATE TABLE anime_relation(anime_id INTEGER,related_bgm_id INTEGER,relation_code TEXT,strict_group INTEGER,source TEXT);
+            INSERT INTO anime_work VALUES (1,101,'2020-01'),(2,102,'2020-08'),(3,103,'2021-01'),(4,104,'2022-01');
+            INSERT INTO anime_relation VALUES (1,102,'side_story',1,'archive'),(1,104,'spin_off',1,'archive'),
+              (3,104,'spin_off',1,'archive'),(4,103,'main_story',1,'archive');
+            """)
+            for _ in range(2):  # Original relations and the normalized graph agree.
+                self.assertEqual([1, 2], [row["id"] for row in relation_component(db, 1)])
+                self.assertEqual([3], [row["id"] for row in relation_component(db, 3)])
+                self.assertEqual([4], [row["id"] for row in relation_component(db, 4)])
+                relation_graph.rebuild(db, force=True)
+            self.assertEqual(4, db.execute("SELECT member_count FROM anime_series_component WHERE anime_id=1").fetchone()[0])
+
     def test_redundant_compilation_branch_is_hidden_not_deleted(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "compilation-branch.sqlite3"

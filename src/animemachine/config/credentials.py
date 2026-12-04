@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,26 +38,37 @@ def credential_path(environment: str, state_dir: Path | None = None) -> Path:
     return _state_dir(state_dir) / "credentials" / name
 
 
+def _windows_principal() -> str:
+    """Use the process identity; inherited USERNAME can name a different user."""
+    try:
+        result=subprocess.run(['whoami.exe','/user','/fo','csv','/nh'],check=True,stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE,timeout=5)
+    except subprocess.SubprocessError as exc:
+        raise OSError('windows_account_identity_unavailable') from exc
+    matches=re.findall(rb'"(S-1-(?:[0-9]+-)*[0-9]+)"',result.stdout)
+    if len(matches)!=1:
+        raise OSError('windows_account_identity_unavailable')
+    return '*'+matches[0].decode('ascii')
+
+
 def _restrict_permissions(path: Path, *, directory: bool = False) -> None:
     if os.name != "nt":
         with contextlib.suppress(OSError):
             os.chmod(path, 0o700 if directory else 0o600)
         return
-    username = os.getenv("USERNAME", "").strip()
-    domain = os.getenv("USERDOMAIN", "").strip()
-    principal = f"{domain}\\{username}" if domain and username else username
-    if not principal:
-        return
+    principal = _windows_principal()
     principal_access = f"{principal}:(OI)(CI)F" if directory else f"{principal}:F"
     system_access = "*S-1-5-18:(OI)(CI)F" if directory else "*S-1-5-18:F"
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
+    try:
         subprocess.run(
             ["icacls.exe", str(path), "/inheritance:r", "/grant:r", principal_access, system_access, "/Q"],
-            check=False,
+            check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=5,
         )
+    except subprocess.SubprocessError as exc:
+        raise OSError('credential_permissions_unavailable') from exc
 
 
 def store(environment: str, value: str, state_dir: Path | None = None) -> Path:
@@ -72,13 +84,16 @@ def store(environment: str, value: str, state_dir: Path | None = None) -> Path:
         if hasattr(os, "fchmod"):
             with contextlib.suppress(OSError):
                 os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        fd = None  # The stream owns the descriptor, including error cleanup.
+        with handle:
             handle.write(secret + "\n")
         temporary.replace(path)
         _restrict_permissions(path)
     except Exception:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             temporary.unlink()
         raise

@@ -13,6 +13,18 @@ from animemachine.integrations import playback
 
 
 class PlaybackTokenTests(unittest.TestCase):
+    def test_sleeping_local_handoff_reports_sleep_without_hiding_remote_empty_state(self):
+        from animemachine.storage.sleep import StorageSleepingError
+        config = {'deployment': {'libraryUncRoot': '/Library'}}
+        with mock.patch.object(playback, 'collect_items', return_value=[]), mock.patch.object(
+                playback, 'require_awake', side_effect=StorageSleepingError('local_library_sleeping')):
+            with self.assertRaisesRegex(StorageSleepingError, 'local_library_sleeping'):
+                playback.playlist_payload(Path('catalog'), 1, config, playback.MediaTokenRegistry(), 'http://localhost')
+            with self.assertRaisesRegex(StorageSleepingError, 'local_library_sleeping'):
+                playback.episode_media(Path('catalog'), 1, config, playback.MediaTokenRegistry(), 'http://localhost', source='', index=1)
+            with self.assertRaisesRegex(ValueError, 'no playable media'):
+                playback.playlist_payload(Path('catalog'), 1, config, playback.MediaTokenRegistry(), 'http://localhost', source='ani-rss:test')
+
     def test_episode_request_renews_whole_playlist_until_hard_expiry(self) -> None:
         registry = playback.MediaTokenRegistry()
         with mock.patch.object(playback.time, "time", return_value=1000):

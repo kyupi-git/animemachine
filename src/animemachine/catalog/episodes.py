@@ -3,8 +3,62 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import sqlite3
+from pathlib import Path
 from typing import Any, Iterable
+
+
+EPISODE_PATTERNS = (
+    re.compile(r"(?i)\bS(?P<season>\d{1,3})[ ._-]*E(?P<episode>\d{1,6})(?:[ ._-]*E(?P<episode2>\d{1,6}))?\b"),
+    re.compile(r"(?i)(?:^|[\[\s._-])(?:EP?|Episode)[ ._-]*(?P<episode>\d{1,6})(?:v\d+)?(?:[\]\s._-]|$)"),
+    re.compile(r"(?:第\s*)?(?P<episode>\d{1,6}(?:\.\d+)?)\s*(?:話|话|集)"),
+    re.compile(r"(?:^|[\[\s._-])(?P<episode>\d{1,6}(?:\.\d+)?)(?:v\d+)?(?:[\]\s._-]|$)"),
+)
+
+
+def parse_episode(name: str, expected_count: int | None = None) -> tuple[int | None, float | None]:
+    """Read episode evidence consistently for indexed and player-visible media.
+
+    Resolution, CRC and codec fields require a suffix or contain letters and
+    cannot match the bare-number grammar. A weak title number outside a known
+    run is not sufficient evidence for an episode.
+    """
+    stem = Path(name).stem
+    for index, pattern in enumerate(EPISODE_PATTERNS):
+        for match in pattern.finditer(stem):
+            number = float(match.group('episode'))
+            if index == len(EPISODE_PATTERNS) - 1:
+                if expected_count and number > expected_count + 3:
+                    continue
+                if not expected_count and 1900 <= number <= 2099:
+                    continue
+            season = match.groupdict().get('season')
+            return int(season) if season else None, number
+    return None, None
+
+
+def normalize_sequence(values: Iterable[float | int], count: int, start: int | None,
+                       *, scheme: str | None = None) -> tuple[dict[float, float], str]:
+    """Choose one numbering scheme for an entire verified release, not per file.
+
+    Overlapping local/absolute numbers alone cannot prove an offset. Preserve
+    them as unresolved instead of producing a non-monotonic mixed sequence.
+    """
+    numbers={float(value) for value in values if math.isfinite(float(value)) and float(value)>=0}
+    detected=scheme
+    if not detected:
+        if not count or not start or start<=1:
+            detected='local'
+        elif numbers and all(start<=number<=start+count-1 for number in numbers) and any(number>count for number in numbers):
+            detected='absolute'
+        elif numbers and all(number<=count for number in numbers) and any(number<start for number in numbers):
+            detected='local'
+        else:
+            detected='unresolved'
+    if detected not in {'local','absolute','unresolved'} or detected=='absolute' and (not start or start<1):
+        raise ValueError('invalid_episode_numbering')
+    return {number:number-start+1 if detected=='absolute' and start else number for number in numbers},detected
 
 
 def _legacy_episode_start_number(db: sqlite3.Connection, anime_id: int, episode_count: int) -> int | None:

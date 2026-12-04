@@ -40,7 +40,7 @@ jobs:
           python scripts/check_compose.py
       - run: docker build --build-arg "ANM_VERSION=$(cat VERSION)" -f packaging/docker/Dockerfile -t animemachine:test .
       - run: docker run --rm -e ANM_CONFIG_PATH=/opt/animemachine/src/animemachine/resources/config.example.json animemachine:test validate-config
-      - uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+      - uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: animemachine:test
           format: spdx-json

@@ -15,6 +15,7 @@ from ..config.loader import archive_group_id, serial_group_matches, serial_profi
 from ..torrents import runtime
 from ..torrents.variants import canonical_platform
 from . import ani_rss
+from .. import background
 
 
 class Conflict(ValueError):
@@ -161,7 +162,7 @@ def check_one(store: Store, db_path: Path, config: dict[str, Any], *, enabled_us
     job = store.claim(now=now, enabled_users=enabled_users)
     if job is None:
         return False
-    interval = max(300, int(config.get("components", {}).get("discovery", {}).get("pollMinutes", 30)) * 60)
+    interval = 7 * background.DAY if job['mode'] == 'archive' else 12 * background.HOUR
     try:
         with contextlib.closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as db:
             row = db.execute("SELECT id FROM anime_work WHERE bgm_id=?", (job["bgm_id"],)).fetchone()
@@ -181,7 +182,7 @@ def check_one(store: Store, db_path: Path, config: dict[str, Any], *, enabled_us
                 with operation():
                     if not store.current(job):
                         return True
-                    result = ani_rss.search(db_path, anime_id, config)
+                    result = ani_rss.search(db_path, anime_id, config, manual=False, interested=True)
                     if result.get("stale"):
                         raise RuntimeError("provider_changed")
                     releases = ani_rss.resources(db_path, anime_id, config)
@@ -215,11 +216,16 @@ def check_one(store: Store, db_path: Path, config: dict[str, Any], *, enabled_us
                     submitted = ani_rss.subscribe(db_path, str(chosen[0]["resourceId"]), config,
                                                   expected_bgm_id=job["bgm_id"], create_only=True)
                     state = "subscription_exists" if submitted.get("state") == "existing" else "subscribed"
+        if remote_ready:
+            work = background.catalog_work(db_path,anime_id,interested=True)
+            plan = background.for_catalog(db_path).decision(f'ani-rss:{work.bgm_id}',work,now=now)
+            if plan.due_at is not None:
+                interval = max(60,plan.due_at-now)
         error = None if remote_ready or job["mode"] == "archive" else "ani_rss_unavailable"
         store.finish(job, state, evidence, now=now, interval=interval, error=error)
     except (OSError, ValueError, RuntimeError, sqlite3.Error, httpx.HTTPError):
         # Remote diagnostics stay in the provider log; stored/UI errors contain no URLs or credentials.
-        retry = min(21600, 300 * 2 ** min(int(job["failures"]), 6))
+        retry = background.retry_delay(int(job['failures'])+1)
         prior = json.loads(job["matches_json"])
         store.finish(job, "available" if prior else "pending", prior, now=now, interval=retry,
                      error="resource_check_failed")

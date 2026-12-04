@@ -7,11 +7,11 @@
 1. 打开 **设置 → 检查更新**。
 2. 点击检查，查看新版本与更新说明。
 3. 根据页面可用的升级操作确认安装，等待程序重启并刷新页面。
-4. 核对页面版本号。Docker 中使用镜像重新部署也可以完成更新。
+4. 核对页面版本号。Docker 从 0.5.x 升级到 0.6.0 时，在原 Compose 项目中将 AnimeMachine 和 Torrent Collector（如有）的镜像标签改为 `0.6.0`，再重新部署。
 
 ## 上传离线升级包
 
-0.5.1 起可在同一页面上传离线升级包：
+在同一页面可上传离线升级包。Docker 从 0.5.x 升级到 0.6.0 时，请使用下方的镜像升级步骤。
 
 1. 在可以下载文件的设备上取得匹配当前部署方式的 `.anm-update.zip`。
 2. 在 **设置 → 检查更新** 选择文件并上传。
@@ -22,24 +22,25 @@
 | 当前部署 | 使用的升级包 |
 | --- | --- |
 | Windows 发布包 | `AnimeMachine-版本-windows.anm-update.zip` |
-| Docker | `AnimeMachine-版本-docker.anm-update.zip` |
+| Linux / macOS 发布包 | `AnimeMachine-版本-系统-架构.anm-update.zip` |
+| Docker 应用更新 | `AnimeMachine-版本-docker.anm-update.zip`，适用于运行环境相同的版本 |
 
 普通 `release-windows.zip` 用于完整解压安装，Docker 的 `tar.gz` 是离线镜像；它们与上传入口使用的升级包用途不同。文件不匹配或校验失败时，当前可用版本继续运行。
 
-## Docker 0.5.0 离线升级
+## Docker 镜像离线升级
 
 正式发布的离线镜像可在 [Releases](https://github.com/kyupi-git/animemachine/releases/latest) 下载，文件名中的 `amd64` 对应 Intel / AMD，`arm64` 对应 ARM。
 
-0.5.0 还没有上传入口，可先从本地镜像升级：
+从 0.5.x 更新到 0.6.0 时需要使用新版 Docker 镜像。用下列方法可在 NAS 无法访问镜像仓库时完成更新。
 
-1. 把 `AnimeMachine-0.5.2-docker-linux-amd64.tar.gz` 上传到 NAS。该文件用于 Intel / AMD；ARM 设备选择对应架构的镜像。
+1. 把 `AnimeMachine-0.6.0-docker-linux-amd64.tar.gz` 上传到 NAS。该文件用于 Intel / AMD；ARM 设备选择对应架构的镜像。
 2. 在终端导入镜像：
 
 ```sh
-docker load -i AnimeMachine-0.5.2-docker-linux-amd64.tar.gz
+docker load -i AnimeMachine-0.6.0-docker-linux-amd64.tar.gz
 ```
 
-3. 在项目目录的 `.env` 中设置 `ANM_IMAGE=animemachine:0.5.2`；使用默认完整组合时，同样设置 `TORRENT_COLLECTOR_IMAGE=animemachine:0.5.2`。
+3. 在项目目录的 `.env` 中设置 `ANM_IMAGE=animemachine:0.6.0`；使用默认完整组合时，同样设置 `TORRENT_COLLECTOR_IMAGE=animemachine:0.6.0`。
 4. 在该目录运行 `docker compose up -d --pull never`，刷新并核对版本。
 
 自定义 Compose 若直接写了镜像地址，则修改相应服务的 `image` 值。目录挂载、环境配置和数据目录继续使用原值。

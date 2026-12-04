@@ -33,8 +33,9 @@ from ..network import transport as network_transport
 from ..network import validators as network_validators, registry as network_registry
 from ..torrents import runtime as runtime_catalog
 from ..torrents.variants import release_variant
-from ..catalog.episodes import _episode_number, _episode_start_number, _local_episode_number
+from ..catalog.episodes import _episode_number, _episode_start_number, _local_episode_number, normalize_sequence
 from .. import __version__
+from .. import background
 
 from ..config.loader import (archive_group_enabled, canonical_resolution, load_resource_group_catalog, manual_policy_override, option_enabled,
                         region_policy_enabled, resource_group_enabled, serial_group_matches, serial_profile_language,
@@ -45,11 +46,12 @@ from ..config.loader import (archive_group_enabled, canonical_resolution, load_r
 MODES = {"prefer": "prefer", "fallback": "fallback", "manual": "manual"}
 COLLECTION = re.compile(r"(?i)(?:\b(?:batch|complete|collection)\b|合集|全集|全卷|全话|全話|一括)")
 EPISODE = re.compile(r"(?i)(?:\b(?:ep(?:isode)?|e)[ ._-]*(\d{1,4})\b|第\s*(\d{1,4})\s*[话話集])")
-RELEASE_EPISODE = re.compile(r"(?i)(?:\bS\d{1,3}E(\d{1,4})(?:v\d+)?\b|\s-\s(\d{1,3})(?:v\d+)?(?=\s*(?:$|[\[(]))|\[(\d{1,3})(?:v\d+)?\])")
+RELEASE_EPISODE = re.compile(r"(?i)(?:\bS\d{1,3}E(\d{1,6})(?:v\d+)?\b|\s-\s(\d{1,6})(?:v\d+)?(?=\s*(?:$|[\[(]))|\[(\d{1,6})(?:v\d+)?\])")
 RESOLUTION = re.compile(r"(?i)(2160|1080|720|576|540|480)[pi]")
 SOURCE_CLASS = re.compile(r"(?i)\b(BD(?:Rip)?|DVD(?:Rip)?|WEB[ ._-]?(?:DL|Rip)|HDTV[ ._-]?Rip|TV[ ._-]?Rip)\b")
 
 _BACKGROUND_RESOURCE_SCAN_LOCK = threading.Lock()
+_RESOURCE_QUERY_LOCK = threading.Lock()
 _COVER_FAILURE_LOCK = threading.Lock()
 _COVER_FAILURES: dict[tuple[str, str], tuple[int | None, float]] = {}
 _COVER_FAILURE_COOLDOWN_SECONDS = 30.0
@@ -73,7 +75,7 @@ CREATE TABLE IF NOT EXISTS ani_rss_state(
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),endpoint TEXT NOT NULL,version TEXT,
   connection_state TEXT NOT NULL,configured_mode TEXT NOT NULL,effective_mode TEXT NOT NULL,
   last_attempt_at TEXT,last_success_at TEXT,last_error TEXT,successful_generation INTEGER NOT NULL DEFAULT 0,
-  credential_fingerprint TEXT
+  credential_fingerprint TEXT,consecutive_failures INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS ani_rss_subscription(
   remote_id TEXT PRIMARY KEY,anime_id INTEGER,title TEXT NOT NULL,bgm_id INTEGER,
@@ -124,9 +126,12 @@ def utcnow() -> str:
 
 def migrate(db: sqlite3.Connection) -> None:
     db.executescript(SCHEMA)
+    db.execute('CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT NOT NULL)')
     columns = {str(row[1]) for row in db.execute("PRAGMA table_info(ani_rss_state)")}
     if "credential_fingerprint" not in columns:
         db.execute("ALTER TABLE ani_rss_state ADD COLUMN credential_fingerprint TEXT")
+    if "consecutive_failures" not in columns:
+        db.execute("ALTER TABLE ani_rss_state ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0")
 
 
 def _remote_timestamp(value: Any) -> str | None:
@@ -204,12 +209,16 @@ def _month_index(value: str) -> int | None:
     return year * 12 + month - 1 if 1 <= month <= 12 else None
 
 
-def automatic_search_eligible(start_month: str, *, today: dt.date | None = None) -> bool:
-    """Background Ani-RSS discovery is limited to the rolling latest 24 aired months."""
+def automatic_search_eligible(start_month: str, *, today: dt.date | None = None,
+                              media_code: str = 'tv', active: bool = False) -> bool:
+    """Age bounds discovery candidates, never excludes an active older work."""
+    if active:
+        return True
     index = _month_index(start_month)
     current = today or dt.date.today()
     current_index = current.year * 12 + current.month - 1
-    return index is not None and current_index - 23 <= index <= current_index
+    months = 36 if media_code == 'movie' else 23
+    return index is not None and current_index - months <= index <= current_index
 
 
 def _work_region_enabled(db: sqlite3.Connection, anime_id: int, config: dict[str, Any]) -> bool:
@@ -219,36 +228,39 @@ def _work_region_enabled(db: sqlite3.Connection, anime_id: int, config: dict[str
 
 
 def background_search_due(db_path: Path, anime_id: int, config: dict[str, Any], *, now: dt.datetime | None = None) -> bool:
-    """Return whether one work should be re-queried by the automatic rolling scanner."""
+    """Use the shared persistent policy for every automatic discovery entry."""
     current = now or dt.datetime.now(dt.timezone.utc)
     if current.tzinfo is None:
         current = current.replace(tzinfo=dt.timezone.utc)
-    with contextlib.closing(sqlite3.connect(db_path, timeout=15)) as db:
+    with contextlib.closing(sqlite3.connect(db_path.absolute().as_uri() + '?mode=ro', uri=True, timeout=15)) as db:
         db.row_factory = sqlite3.Row
-        migrate(db)
-        work = db.execute("SELECT start_month FROM anime_work WHERE id=?", (anime_id,)).fetchone()
-        if not work or not automatic_search_eligible(str(work["start_month"] or ""), today=current.date()):
-            return False
         if not _work_region_enabled(db, anime_id, config):
             return False
-        row = db.execute("SELECT last_attempt_at,error_text FROM ani_rss_search_state WHERE anime_id=?", (anime_id,)).fetchone()
-    if not row or not row[0]:
-        return True
-    try:
-        last = dt.datetime.fromisoformat(str(row[0]).replace("Z", "+00:00"))
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=dt.timezone.utc)
-    except ValueError:
-        return True
-    if last > current + dt.timedelta(minutes=1):
-        return True
-    poll = max(5, int(config.get("components", {}).get("discovery", {}).get("pollMinutes", 30)))
-    retry_minutes = min(poll, 5) if len(row) > 1 and row[1] else poll
-    return current - last >= dt.timedelta(minutes=retry_minutes)
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE name='ani_rss_search_state'").fetchone()
+        row = db.execute("SELECT last_attempt_at,error_text FROM ani_rss_search_state WHERE anime_id=?", (anime_id,)).fetchone() if table else None
+    work = background.catalog_work(db_path, anime_id)
+    if work.excluded:
+        return False
+    with contextlib.closing(sqlite3.connect(db_path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+        month = db.execute('SELECT start_month FROM anime_work WHERE id=?',(anime_id,)).fetchone()
+    known_release_pending = work.release_at is not None and current.timestamp() < work.release_at + 7 * background.DAY
+    if not automatic_search_eligible(str(month[0] or ''),today=current.date(),media_code=work.media,
+                                    active=work.subscribed or work.interested or work.pending_extras or known_release_pending):
+        return False
+    scheduler = background.for_catalog(db_path)
+    key = f'ani-rss:{work.bgm_id}'
+    if row:
+        prior = background.instant(row[0])
+        if prior and prior <= current.timestamp() + 60:
+            scheduler.seed_attempt(key, work, prior)
+    else:
+        return True  # One baseline for a new/reconfigured provider; no cycle reset.
+    return scheduler.decision(key, work, now=current.timestamp()).due(current.timestamp())
 
 
 def automatic_search_ids(db_path: Path, *, today: dt.date | None = None) -> list[int]:
-    """Current-season TV first, then recent six months and months 7..24."""
+    """Current/recent titles, followed works, three-year films and known releases."""
+    from ..torrents.content_policy import excluded_ids
     current = today or dt.date.today()
     current_index = current.year * 12 + current.month - 1
     cutoff_index = current_index - 23
@@ -270,7 +282,25 @@ def automatic_search_ids(db_path: Path, *, today: dt.date | None = None) -> list
             "SELECT id FROM anime_work WHERE start_month>=? AND start_month<? ORDER BY start_month DESC,id",
             (cutoff, recent_start),
         )]
-    return recent + older
+        additional: list[int] = []
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'media_code' in columns:
+            movie_start = background.add_months(current.replace(day=1),-36).strftime('%Y-%m')
+            additional.extend(int(row[0]) for row in db.execute(
+                "SELECT id FROM anime_work WHERE media_code='movie' AND start_month>=? AND start_month<=? ORDER BY start_month DESC,id",
+                (movie_start,current_month)))
+            if 'anime_release_event' in tables:
+                additional.extend(int(row[0]) for row in db.execute('''SELECT DISTINCT w.id
+                    FROM anime_work w JOIN anime_release_event e ON e.anime_id=w.id
+                    WHERE w.media_code='movie' AND w.start_month<=? AND e.event_type='bd' AND e.release_date>=?''',
+                    (current_month, (current - dt.timedelta(days=7)).isoformat())))
+        if 'ani_rss_subscription' in tables:
+            additional.extend(int(row[0]) for row in db.execute(
+                'SELECT anime_id FROM ani_rss_subscription WHERE anime_id IS NOT NULL AND enabled=1 AND deleted_at IS NULL'))
+        if 'runtime_watch' in tables:
+            additional.extend(int(row[0]) for row in db.execute("SELECT anime_id FROM runtime_watch WHERE state='active'"))
+        excluded = excluded_ids(db)
+    return [identity for identity in dict.fromkeys([*recent,*additional,*older]) if identity not in excluded]
 
 
 def refresh_background_resources(db_path: Path, config: dict[str, Any], *,
@@ -291,6 +321,7 @@ def refresh_background_resources(db_path: Path, config: dict[str, Any], *,
         if not acquired:
             return {"started": False, "reason": "busy", "checked": 0, "refreshed": 0, "failed": 0}
         checked = refreshed = failed = 0
+        last_error = None
         for anime_id in automatic_search_ids(db_path):
             if ((stop_event is not None and stop_event.is_set())
                     or (abort_event is not None and abort_event.is_set())):
@@ -307,18 +338,28 @@ def refresh_background_resources(db_path: Path, config: dict[str, Any], *,
             if not background_search_due(db_path, anime_id, config):
                 continue
             try:
-                search_result = search(db_path, anime_id, config)
+                search_result = search(db_path, anime_id, config, manual=False, abort_event=abort_event)
                 if search_result.get("stale"):
                     break
-                refreshed += 1
-            except (OSError, RuntimeError, urllib.error.URLError, httpx.RequestError):
-                failed += 1
+                refreshed += not search_result.get("cached")
+            except background.SearchDeferred:
                 break
-            except (ValueError, sqlite3.Error):
+            except (OSError, RuntimeError, urllib.error.URLError, httpx.RequestError) as exc:
                 failed += 1
-                continue
+                last_error = type(exc).__name__
+                break
+            except sqlite3.Error as exc:
+                if background.database_busy(exc):
+                    break
+                failed += 1
+                last_error = type(exc).__name__
+            except ValueError as exc:
+                if str(exc) == 'content_excluded':
+                    continue
+                failed += 1
+                last_error = type(exc).__name__
         return {"started": True, "reason": "complete", "checked": checked,
-                "refreshed": refreshed, "failed": failed}
+                "refreshed": refreshed, "failed": failed, **({"errorType": last_error} if last_error else {})}
 
 
 def _secret() -> str:
@@ -678,6 +719,8 @@ def sync_due(db_path: Path, config: dict[str, Any], *, now: dt.datetime | None =
             route_row = db.execute(
                 "SELECT value FROM metadata WHERE key='ani_rss_route_revision'"
             ).fetchone() if metadata_table else None
+            active = bool(db.execute('SELECT 1 FROM ani_rss_subscription WHERE enabled=1 AND deleted_at IS NULL LIMIT 1').fetchone()) if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='ani_rss_subscription'").fetchone() else False
     except sqlite3.Error:
         return True
     if not row:
@@ -715,10 +758,9 @@ def sync_due(db_path: Path, config: dict[str, Any], *, now: dt.datetime | None =
     future_tolerance = dt.timedelta(minutes=1)
     if last_attempt > current + future_tolerance or (last_success and last_success > current + future_tolerance):
         return True
-    retry_minutes = min(settings["syncMinutes"], 5)
     if str(values.get("connection_state")) != "ready" or values.get("last_error") or last_success is None:
-        return current - last_attempt >= dt.timedelta(minutes=retry_minutes)
-    return current - last_success >= dt.timedelta(minutes=settings["syncMinutes"])
+        return current - last_attempt >= dt.timedelta(seconds=background.retry_delay(int(values.get('consecutive_failures') or 1)))
+    return current - last_success >= dt.timedelta(minutes=5 if active else settings["syncMinutes"])
 
 
 def _cover_endpoint_available(endpoint: str, credential_fingerprint: str) -> bool:
@@ -923,7 +965,7 @@ def probe(config: dict[str, Any], api_key: str | None = None, *, use_saved_key: 
 
 
 def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event | None = None,
-         media_remote_ids: set[str] | None = None) -> dict[str, Any]:
+         media_remote_ids: set[str] | None = None, targeted_media: bool = False) -> dict[str, Any]:
     settings = _settings(config); stamp = utcnow()
     key = _secret()
     fingerprint = _credential_fingerprint(key, settings["endpoint"]) if key else None
@@ -959,11 +1001,14 @@ def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event 
             _record_route_revision(db, route_revision)
             db.execute("""INSERT INTO ani_rss_state
                 (singleton,endpoint,version,connection_state,configured_mode,effective_mode,last_attempt_at,
-                 last_success_at,last_error,successful_generation,credential_fingerprint)
-                VALUES(1,?,?,?,?,'manual',?,?,?,0,?)
+                 last_success_at,last_error,successful_generation,credential_fingerprint,consecutive_failures)
+                VALUES(1,?,?,?,?,'manual',?,?,?,0,?,1)
                 ON CONFLICT(singleton) DO UPDATE SET endpoint=excluded.endpoint,connection_state='error',
                 configured_mode=excluded.configured_mode,effective_mode='manual',last_attempt_at=excluded.last_attempt_at,
-                last_error=excluded.last_error,credential_fingerprint=excluded.credential_fingerprint""",
+                last_error=excluded.last_error,credential_fingerprint=excluded.credential_fingerprint,
+                consecutive_failures=CASE WHEN ani_rss_state.endpoint=excluded.endpoint
+                    AND ani_rss_state.credential_fingerprint IS excluded.credential_fingerprint
+                    THEN ani_rss_state.consecutive_failures+1 ELSE 1 END""",
                 (settings["endpoint"], None, "error", settings["mode"], stamp, None,
                  f"{type(exc).__name__}: {exc}", fingerprint))
         return {"state": "error", "effectiveMode": "manual", "errorType": type(exc).__name__,
@@ -1106,7 +1151,12 @@ def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event 
             # A prior URL is retained when listAni temporarily omits it, so one
             # incomplete payload cannot freeze an otherwise healthy media snapshot.
             if anime_id is not None and subscription_url:
-                mapped_subscriptions.append((remote_id, anime_id, subscription_url))
+                checked = db.execute('SELECT value FROM metadata WHERE key=?',('ani_rss_media_checked:'+remote_id,)).fetchone() if targeted_media else None
+                checked_at = background.instant(checked[0]) if checked else None
+                changed = (previous is None or current_episode != previous_current
+                           or (remote_download_at or '') != (str(previous_episode_state['last_download_at'] or '') if previous_episode_state else ''))
+                if not targeted_media or changed or checked_at is None or time.time()-checked_at >= 3600:
+                    mapped_subscriptions.append((remote_id, anime_id, subscription_url))
         # A prior Bangumi ``no_cover`` is only negative evidence for the
         # sources available at that time. Once a healthy Ani-RSS snapshot maps
         # an explicit cover to the work, release that negative cache so the next
@@ -1148,7 +1198,10 @@ def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event 
             ON CONFLICT(singleton) DO UPDATE SET endpoint=excluded.endpoint,version=excluded.version,
             connection_state='ready',configured_mode=excluded.configured_mode,effective_mode=excluded.effective_mode,
             last_attempt_at=excluded.last_attempt_at,last_error=NULL,successful_generation=excluded.successful_generation,
-            credential_fingerprint=excluded.credential_fingerprint""",
+            credential_fingerprint=excluded.credential_fingerprint,
+            consecutive_failures=CASE WHEN ani_rss_state.endpoint=excluded.endpoint
+                AND ani_rss_state.credential_fingerprint IS excluded.credential_fingerprint
+                THEN ani_rss_state.consecutive_failures ELSE 0 END""",
             (settings["endpoint"], capability.get("version"), "ready", settings["mode"], settings["mode"],
              stamp, None, None, generation, fingerprint))
 
@@ -1223,6 +1276,8 @@ def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event 
             for remote_id, items in media_results.items():
                 anime_id = anime_by_remote[remote_id]
                 _publish_media(db, remote_id, anime_id, items, stamp)
+                db.execute("INSERT INTO metadata(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           ('ani_rss_media_checked:'+remote_id,stamp))
     # Remote deletion cleanup must not depend on any remaining subscription
     # returning a non-empty media result in this particular generation.
     with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as db, db:
@@ -1235,14 +1290,15 @@ def sync(db_path: Path, config: dict[str, Any], *, abort_event: threading.Event 
     with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as db, db:
         migrate(db)
         if snapshot_complete:
-            db.execute("UPDATE ani_rss_state SET last_success_at=?,last_error=NULL WHERE singleton=1", (stamp,))
+            db.execute("UPDATE ani_rss_state SET last_success_at=?,last_error=NULL,consecutive_failures=0 WHERE singleton=1", (stamp,))
         elif media_remote_ids is None or not media_complete or not listing_complete:
             reason = (
                 f"SubscriptionSnapshotIncomplete: advertised={advertised_total},received={len(subscriptions)}"
                 if not listing_complete else
                 f"MediaSnapshotIncomplete: failures={media_failures},deferred={media_deferred}"
             )
-            db.execute("UPDATE ani_rss_state SET last_error=? WHERE singleton=1", (reason,))
+            db.execute("UPDATE ani_rss_state SET last_error=?,consecutive_failures=CASE WHEN ? THEN consecutive_failures+1 ELSE 0 END WHERE singleton=1",
+                       (reason, bool(media_failures or not listing_complete)))
     return {"state": "ready", "version": capability.get("version"), "effectiveMode": settings["mode"],
             "subscriptions": len(seen), "mapped": mapped, "deleted": deleted, "generation": generation,
             "mediaSubscriptions": len(media_results), "mediaFailures": media_failures,
@@ -1540,6 +1596,8 @@ def _resource_fields(title: str) -> tuple[str, int | None, int | None]:
     resolution = RESOLUTION.search(title)
     episode = EPISODE.search(title) or RELEASE_EPISODE.search(title)
     number = int(next(value for value in episode.groups() if value)) if episode else None
+    if number is not None and 1900<=number<=2099 and not EPISODE.search(title) and not re.search(r'(?i)\bS\d+E'+str(number)+r'\b',title):
+        number=None
     return source_class, int(resolution.group(1)) if resolution else None, number
 
 
@@ -1550,7 +1608,7 @@ def _resource_episode(item: dict[str, Any]) -> int | None:
         try:
             number = float(value)
             if number > 0:
-                return int(number) if number.is_integer() and number <= 9999 else None
+                return int(number) if number.is_integer() and number <= 100000 else None
         except (TypeError, ValueError, OverflowError):
             pass
     return _resource_fields(str(item.get("title") or ""))[2]
@@ -1640,8 +1698,16 @@ def _catalog_episode_hints(db: sqlite3.Connection, anime_id: int) -> tuple[int, 
 
 
 def _resource_observations(items: list[dict[str, Any]], count: int, start: int | None) -> list[tuple[int, str | None]]:
-    return [(_local_episode_number(episode, count, start), _resource_published_at(item))
-            for item in items for episode in [_resource_episode(item)] if episode is not None]
+    pairs=[(episode,_resource_published_at(item)) for item in items for episode in [_resource_episode(item)] if episode is not None]
+    mapping,scheme=normalize_sequence((number for number,_ in pairs),count,start)
+    if scheme=='unresolved':
+        # Independent groups can use local and cumulative numbering in the
+        # same response. Only disjoint ranges admit a unique per-item mapping.
+        if start and start>count and all(0<number<=count or start<=number<start+count for number,_ in pairs):
+            mapping={number:_local_episode_number(number,count,start) for number,_ in pairs}
+        else:
+            return []
+    return [(int(mapping[number]),stamp) for number,stamp in pairs]
 
 
 def _reconcile_release_progress(db: sqlite3.Connection, anime_id: int, count: int, start: int | None,
@@ -1656,8 +1722,10 @@ def _reconcile_release_progress(db: sqlite3.Connection, anime_id: int, count: in
     record_release_progress(db, anime_id, frontier, stamp, published_at=published)
 
 
-def reconcile_cached_resources(db_path: Path) -> dict[str, int]:
+def reconcile_cached_resources(db_path: Path, *, can_continue: Callable[[], bool] = lambda: True) -> dict[str, int | bool]:
     """Upgrade resource evidence from cached responses without another remote scan."""
+    if not can_continue():
+        return {'examined': 0, 'updated': 0, 'complete': False}
     with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as db, db:
         db.row_factory = sqlite3.Row
         migrate(db)
@@ -1668,6 +1736,8 @@ def reconcile_cached_resources(db_path: Path) -> dict[str, int]:
         observations: dict[int, list[tuple[int, str | None]]] = {}
         updated = 0
         for row in rows:
+            if not can_continue():
+                return {'examined': len(rows), 'updated': updated, 'complete': False}
             anime_id = int(row["anime_id"])
             try:
                 payload = json.loads(row["payload_json"])
@@ -1700,7 +1770,33 @@ def reconcile_cached_resources(db_path: Path) -> dict[str, int]:
         for anime_id, pairs in observations.items():
             count, start = hints[anime_id]
             _reconcile_release_progress(db, anime_id, count, start, pairs, stamp)
-        return {"examined": len(rows), "updated": updated}
+        clocks=[(anime_id,db.execute('SELECT bgm_id FROM anime_work WHERE id=?',(anime_id,)).fetchone(),pairs)
+                for anime_id,pairs in observations.items()]
+        result={"examined":len(rows),"updated":updated,'complete':True}
+    # Reuse actual cached publication dates on upgrade; never treat the cache's
+    # discovery/expiry timestamp as a new weekly release. No Catalog writer is
+    # held while publishing the independent scheduler's state.
+    scheduler=background.for_catalog(db_path)
+    for anime_id,identity,pairs in clocks:
+        if not can_continue():
+            return {**result, 'complete': False}
+        if not identity:
+            continue
+        known=scheduler.publication(int(identity[0]))
+        prior=int(known.get('episode') or 0)
+        pending=[pair for pair in dict.fromkeys(pairs)
+                 if pair[0]>prior or (pair[0]==prior and not known.get('published'))]
+        if not pending:
+            continue
+        work=background.catalog_work(db_path,anime_id)
+        if work.bgm_id!=identity[0]:
+            continue
+        for episode,published in sorted(pending,key=lambda item:background.instant(item[1]) or 0):
+            if not can_continue():
+                return {**result, 'complete': False}
+            if instant:=background.instant(published):
+                scheduler.observe(f'ani-rss:{work.bgm_id}',work,episode,instant)
+    return result
 
 
 def record_release_progress(db: sqlite3.Connection, anime_id: int, episode: int, stamp: str,
@@ -1743,7 +1839,43 @@ def _search_keywords(names: list[str]) -> list[str]:
     return list(dict.fromkeys(keywords))[:10]
 
 
-def search(db_path: Path, anime_id: int, config: dict[str, Any]) -> dict[str, Any]:
+def search(db_path: Path, anime_id: int, config: dict[str, Any], *, manual: bool = True,
+           interested: bool = False, abort_event: threading.Event | None = None) -> dict[str, Any]:
+    scheduler = background.for_catalog(db_path)
+    work = background.catalog_work(db_path, anime_id, interested=interested)
+    key = f'ani-rss:{work.bgm_id}'
+    with contextlib.closing(sqlite3.connect(db_path.absolute().as_uri() + '?mode=ro', uri=True)) as db:
+        initialized = db.execute("SELECT 1 FROM sqlite_master WHERE name='ani_rss_search_state'").fetchone()
+        initialized = initialized and db.execute('SELECT 1 FROM ani_rss_search_state WHERE anime_id=?',(anime_id,)).fetchone()
+    token = scheduler.claim(key, work, manual=manual or not initialized)
+    if token is None:
+        cached = resources(db_path, anime_id, config)
+        return {'animeId': anime_id, 'found': len(cached), 'eligible': sum(bool(row.get('eligible')) for row in cached),
+                'cached': True, 'nextCheckAt': scheduler.decision(key,work).due_at}
+
+    def allowed() -> bool:
+        return scheduler.valid(key, token) and (manual or abort_event is None or not abort_event.is_set())
+
+    try:
+        while not _RESOURCE_QUERY_LOCK.acquire(timeout=.1):
+            if not allowed():
+                raise background.SearchDeferred()
+        try:
+            result = _search(db_path, anime_id, config, can_continue=allowed, automatic=not manual)
+        finally:
+            _RESOURCE_QUERY_LOCK.release()
+        scheduler.finish(key, token)
+        return result
+    except background.SearchDeferred:
+        scheduler.finish(key, token, error='resource_search_deferred')
+        raise
+    except Exception:
+        scheduler.finish(key, token, error='resource_search_failed')
+        raise
+
+
+def _search(db_path: Path, anime_id: int, config: dict[str, Any], *,
+            can_continue: Callable[[], bool] = lambda: True, automatic: bool = False) -> dict[str, Any]:
     from ..torrents.content_policy import require_allowed
     require_allowed(db_path, anime_id)
     settings = _settings(config)
@@ -1754,8 +1886,7 @@ def search(db_path: Path, anime_id: int, config: dict[str, Any]) -> dict[str, An
     provider_fingerprint = _credential_fingerprint(key, provider_endpoint)
     provider_route_revision = _route_revision(settings)
     client = _client(config, key); stamp = utcnow()
-    poll_minutes = max(5, int(config.get("components", {}).get("discovery", {}).get("pollMinutes", 30)))
-    expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=max(24, poll_minutes / 30))).replace(microsecond=0).isoformat()
+    expires = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=24)).replace(microsecond=0).isoformat()
     with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as db, db:
         db.row_factory = sqlite3.Row; migrate(db)
         work = db.execute("SELECT * FROM anime_work WHERE id=?", (anime_id,)).fetchone()
@@ -1775,6 +1906,15 @@ def search(db_path: Path, anime_id: int, config: dict[str, Any]) -> dict[str, An
             page = _mikan_page(str(evidence.get("url") or ""))
             if page:
                 known_pages[page] = {"title": row[0], "bgmId": int(work["bgm_id"])}
+        if not known_pages:
+            for cached in db.execute('SELECT payload_json FROM ani_rss_resource WHERE anime_id=? ORDER BY rank_key', (anime_id,)):
+                try:
+                    payload = json.loads(cached[0])
+                    page = _mikan_page(str(payload.get('rss') or ''))
+                    if page:
+                        known_pages[page] = {'title': payload.get('workTitle') or names[0], 'bgmId':int(work['bgm_id'])}
+                except (ValueError, TypeError):
+                    continue
         episode_count, episode_start = _catalog_episode_hints(db, anime_id)
     def record_failure(exc: BaseException) -> None:
         with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as failure_db, failure_db:
@@ -1785,11 +1925,17 @@ def search(db_path: Path, anime_id: int, config: dict[str, Any]) -> dict[str, An
             )
 
     def remote_call(path: str, *, expected_type: type[Any] | None = None, **kwargs: Any) -> Any:
+        if not can_continue():
+            raise background.SearchDeferred()
         try:
-            result = client.call(path, **kwargs)
+            provider_key = 'ani-rss:' + hashlib.sha256(provider_endpoint.rstrip('/').encode()).hexdigest()
+            with background.for_catalog(db_path).provider(provider_key, automatic=automatic, can_continue=can_continue):
+                result = client.call(path, **kwargs)
             if expected_type is not None and result is not None and not isinstance(result, expected_type):
                 raise RuntimeError(f"Ani-RSS {path} returned an unsupported payload")
             return result
+        except background.SearchDeferred:
+            raise
         except (OSError, ValueError, RuntimeError, urllib.error.URLError, httpx.RequestError) as exc:
             record_failure(exc)
             raise
@@ -1916,6 +2062,11 @@ def search(db_path: Path, anime_id: int, config: dict[str, Any]) -> dict[str, An
                         json.dumps(item["payload"], ensure_ascii=False, separators=(",", ":")), stamp, expires))
         db.execute("UPDATE ani_rss_search_state SET last_success_at=?,result_count=?,error_text=NULL WHERE anime_id=?",
                    (stamp, len(resources), anime_id))
+    context = background.catalog_work(db_path, anime_id)
+    scheduler = background.for_catalog(db_path)
+    frontier = max((episode for episode, _ in observed), default=0)
+    published = min((value for episode, value in observed if episode == frontier and value), default=None)
+    scheduler.observe(f'ani-rss:{context.bgm_id}', context, frontier, background.instant(published))
     return {"animeId": anime_id, "found": len(resources), "eligible": sum(1 for item in resources if item["eligible"])}
 
 
@@ -1929,8 +2080,7 @@ def resources(db_path: Path, anime_id: int, config: dict[str, Any] | None = None
             return []
         if blocked(db, anime_id):
             return []
-        rows = db.execute("SELECT * FROM ani_rss_resource WHERE anime_id=? AND expires_at>=? ORDER BY rank_key,resource_id",
-                          (anime_id, utcnow())).fetchall()
+        rows = db.execute("SELECT * FROM ani_rss_resource WHERE anime_id=? ORDER BY rank_key,resource_id", (anime_id,)).fetchall()
         rows = [part for row in rows for part in _resource_variants(row) if not excluded_text(_resource_policy_title(part))]
         decisions = {}
         if config is not None:
@@ -2014,15 +2164,24 @@ def subscriptions_for_anime(db_path: Path, anime_id: int) -> list[dict[str, Any]
 
 
 def _load_resource(db_path: Path, resource_id: str, config: dict[str, Any] | None = None, *,
-                   policy_override: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
+                   policy_override: bool = False, refreshed: bool = False) -> tuple[dict[str, Any], dict[str, Any]]:
     parent_id, _, variant_key = resource_id.partition("~")
     if variant_key and not re.fullmatch(r"[0-9a-f]{16}", variant_key):
         raise ValueError("Ani-RSS resource is missing, expired, or ineligible")
     db = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15); db.row_factory = sqlite3.Row
     try:
-        base = db.execute("SELECT * FROM ani_rss_resource WHERE resource_id=? AND expires_at>=?", (parent_id, utcnow())).fetchone()
+        base = db.execute("SELECT * FROM ani_rss_resource WHERE resource_id=?", (parent_id,)).fetchone()
         if base is None:
             raise ValueError("Ani-RSS resource is unavailable: missing or expired")
+        if (background.instant(base['expires_at']) or 0) < time.time():
+            if config is None or refreshed:
+                raise ValueError('Ani-RSS resource is unavailable: missing or expired')
+            owner = int(base['anime_id'])
+            db.close()
+            result = search(db_path,owner,config)
+            if result.get('cached') or result.get('stale'):
+                raise background.SearchDeferred()
+            return _load_resource(db_path,resource_id,config,policy_override=policy_override,refreshed=True)
         variants = _resource_variants(base) if base else []
         row = next((item for item in variants if item["resource_id"] == resource_id), None)
         # Old preview plans remain usable when the feed still has one version.
@@ -2264,12 +2423,14 @@ def partition_plan(db_path: Path, request: dict[str, Any], config: dict[str, Any
                 if not remote and routing_mode == "default":
                     raise ValueError(f"Ani-RSS selection for anime {requested_id} is unavailable")
                 if remote:
-                    remote_jobs.append({**_remote_plan_job(remote), "policyOverride": not bool(remote["eligible"])}); continue
+                    remote_jobs.append({**_remote_plan_job(remote), "requestedAnimeId": requested_id,
+                                        "policyOverride": not bool(remote["eligible"])}); continue
             local: list[dict[str, Any]] = []
             if routing_mode != "ani-rss":
-                local = [item for item in runtime_catalog.torrents_for_anime(db, owner, config) if item["eligible"] or (
-                    item.get("canOverride") and item["infoHash"] == local_token and
-                    manual_policy_override(request, (requested_id, owner), f"torrent:{local_token}"))]
+                local = [item for item in runtime_catalog.torrents_for_anime(db, owner, config, include_pending=bool(local_token))
+                         if (not item.get("targetPending") or item["infoHash"] == local_token) and (item["eligible"] or (
+                             item.get("canOverride") and item["infoHash"] == local_token and
+                             manual_policy_override(request, (requested_id, owner), f"torrent:{local_token}")))]
             if routing_mode == "torrent":
                 if local:
                     local_ids.append(requested_id)
@@ -2299,7 +2460,7 @@ def partition_plan(db_path: Path, request: dict[str, Any], config: dict[str, Any
             if choose_remote:
                 remote = _best_resource(db_path, requested_id, owner, config)
         if remote:
-            remote_jobs.append(_remote_plan_job(remote))
+            remote_jobs.append({**_remote_plan_job(remote), "requestedAnimeId": requested_id})
         elif routing_mode == "ani-rss":
             with contextlib.closing(sqlite3.connect(db_path, timeout=60)) as db:
                 db.row_factory = sqlite3.Row

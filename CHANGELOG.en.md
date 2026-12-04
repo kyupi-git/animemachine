@@ -5,6 +5,34 @@
 
 Changes affecting everyday use, with the newest release first.
 
+## 0.6.0
+
+0.6.0 adds tools for organizing local collections and comparing editions, expands playback for long-running series, and improves release checks, subscriptions, and downloads.
+
+### Added and improved
+
+- Added folder organization to preview and move, copy, merge, or split existing files by title, with matching external subtitles included.
+- Added organization history to review changes, resume interrupted operations, and undo eligible moves.
+- Added edition comparison for episode coverage, video specs, size, and exclusive content, with an option to generate an organization preview.
+- Added a collection review for unmatched files, episode numbers, and missing episodes, with folder-wide episode corrections and undo.
+- Added coordinated folder moves for verified downloader jobs, which update the save location and restore the previous task state when finished.
+- Added an optional Long-running series tab in Release Radar, with episode ranges, quick jumps, and catch-up playback.
+- Added manual Torrent upload to check a local torrent file against a title and submit it to qBittorrent.
+- Added download task status and start controls in title details, with selected batch starts in the task preview.
+- Improved release actions with direct subscriptions and single-download submission in title details, plus a file and destination preview for batches.
+- Improved collection matching to show scan results in batches and recognize nested folders, episode-range folders, and multiple editions.
+- Improved ongoing release checks based on actual update times, with follow-up checks for delays, selected groups, and extra episodes at the end of a season.
+- Improved collection and film release checks based on release dates and resource type. Background tasks shows the next scheduled check.
+- Improved collection sleep so the current episode can finish and a download can wake the library for that operation.
+- Improved browsing responsiveness on the home page and in Release Radar while the rest of the catalog is prepared in the background.
+- Improved Torrent search to show verified results first, add online results as they arrive, and explain preference mismatches before a one-time selection.
+
+### Fixed
+
+- Fixed episode matching for four-digit and longer numbers and for titles that mix absolute and season episode numbers.
+- Fixed media handoff and playback reporting issues during continuous playback.
+- Fixed access to credentials and backups in some Windows environments.
+
 ## 0.5.2
 
 0.5.2 adds background tasks, media corrections and settings backups, simplifies access to the deployment file, and improves resource selection and browsing.

@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..config.loader import canonical_resolution, load_resource_group_catalog, option_enabled
+from .title_identity import bracket_episode
 
 
 GROUP_RULES = [
@@ -431,7 +432,7 @@ def classify(filename: str, info_name: str, files: list[dict], policy: dict | No
         source = "VHSRip"
     elif re.search(r"(?:laser[ ._-]?disc|ld)[ ._-]?rip", lower):
         source = "LDRip"
-    elif re.search(r"bd[ ._-]?rip|blu[ ._-]?ray", lower):
+    elif re.search(r"bd[ ._-]?rip|blu[ ._-]?ray|[\[(]bd[ ._-]+(?:480|720|1080|2160)p", lower):
         source = "BDRip"
     else:
         source = "Unknown"
@@ -453,6 +454,11 @@ def classify(filename: str, info_name: str, files: list[dict], policy: dict | No
         episode_numbers.update(int(value) for value in re.findall(
             r"\s0*(\d{1,4})(?=\s*\((?:web[ ._-]?(?:dl|rip)|hdtv|tv[ ._-]?rip)\b)", lower))
     single_episode = len(media) <= 2 and bool(episode_numbers)
+    if len(media) == 1:
+        number = bracket_episode(media[0]["path"])
+        if number is not None and number.is_integer():
+            episode_numbers.add(int(number))
+            single_episode = True
     reject = []
     configured = (policy or {}).get("torrentPolicy", policy or {})
     allow_unlisted = configured.get("allowUnlisted", {})

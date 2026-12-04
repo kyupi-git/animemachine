@@ -123,7 +123,8 @@ const selected = new Set(),
   policyOverrides = new Map(),
   playbackSources = new Map(),
   playbackEditions = new Map(),
-  planState = { id: null },
+  submittingResourceWorks = new Set(),
+  detailTorrentSubmissions = new Map(),
   relationHiddenCodes = new Set();
 const modalStack = [];
 function topModalDialog() {
@@ -239,13 +240,14 @@ const i18n = {
     aboutComponents: "可按需接入 Ani-RSS、qBittorrent 和已有媒体目录，统一查看资源、任务与收藏状态。",
     backgroundTasks: "后台任务",
     tasksEmpty: "当前没有后台任务。",
+    taskScheduleUnavailable: "后台计划暂不可用，请查看设置中的日志。",
     taskRunning: "进行中",
     taskComplete: "已完成",
     taskFailed: "未完成",
     taskInterrupted: "已中断",
     taskPaused: "已暂停",
     taskRetry: "重试",
-    taskRetryHint: "可重试未完成的任务，已完成的部分会按现有规则保留。",
+    taskRetryHint: "任务会在后台继续；未完成时可重试。",
     mediaCorrections: "纠正媒体识别",
     mediaCorrectionsHint: "将已扫描的文件关联到作品，并调整集数。仅修改识别记录，不移动或改写媒体。",
     mediaCorrectionsShort: "关联未识别的文件，调整作品与集数。",
@@ -416,7 +418,7 @@ const i18n = {
     libraryState: "收藏库状态",
     localLibrary: "本地入库",
     externalReadOnly: "外部只读",
-    submittedDownload: "提交下载",
+    submittedDownload: "已提交",
     notInLibrary: "暂未入库",
     existing: "已存在·已下载",
     localExisting: "本地已有",
@@ -429,7 +431,6 @@ const i18n = {
     external: "外部来源（只读）",
     selectedWorks: "部作品已选择",
     clear: "清空",
-    previewPlan: "预览下载计划",
     enableSubscription: "启用订阅",
     subscriptionPlan: "订阅确认",
     mixedPlan: "订阅与下载",
@@ -437,12 +438,11 @@ const i18n = {
     torrents: "资源",
     reloadList: "重新载入",
     collectorWorkSearch: "作品资源检索", collectorSearchLimits: "检索数量与时限", collectorMaxResults: "最多保存资源数", collectorTimeout: "检索时限（秒）", collectorPool: "Torrent 资源池", collectorMonitor: "定时扫描资源池", collectorCollection: "自动采集 Torrent", collectorHistory: "补充历史资源", collectorHint: "作品检索可直接使用；自动采集由联合部署中的 Torrent Collector 执行。资源收录与排序沿用“常规”和“资源组”中的偏好。", collectorSourcesRequired: "请至少选择一个 Torrent 检索来源。",
-    aniRssSubscriptionResources: "Ani-RSS 订阅", torrentResources: "Torrent 下载", exactResourceHint: "订阅仅使用所选资源组和版本。", resourceVariantChanged: "资源版本已更新，请重新选择。",
+    aniRssSubscriptionResources: "Ani-RSS 订阅", torrentResources: "Torrent 下载", resourceVariantChanged: "资源版本已更新，请重新选择。",
     noTorrent: "暂未找到资源，可尝试重新搜索。",
     excludedSourceClass: "片源类型不符",
     excludedSerialProfile: "语言不符",
     forceSubscribe: "强行订阅",
-    forceDownload: "强行下载",
     forcePolicyNotice: "本次使用未勾选的资源，仅对当前选择生效。",
     excludedResourceGroup: "资源组不符",
     excludedResourceVariant: "资源版本未勾选",
@@ -451,8 +451,71 @@ const i18n = {
     excludedScope: "作品范围不符",
     excludedManifest: "文件映射不符",
     excludedPolicy: "策略不符",
+    torrentPreparing: "正在查找本地候选…",
+    torrentChecked: "已核验 {count} 个种子",
+    uploadTorrent: "手动上传",
+    torrentUploadChecking: "正在核对种子…",
+    torrentUploadInvalid: "无法读取种子。请选择有效的 .torrent 文件。",
+    torrentUploadMismatch: "无法确认这个种子属于当前作品。请检查标题和季数。",
+    torrentUploadUnavailable: "暂时无法准备这个种子，请稍后重试。",
+    torrentUploadRelated: "种子对应关联作品",
+    torrentRelatedResults: "关联作品的 Torrent",
+    torrentAlreadySubmitted: "这个种子已提交。",
+    torrentCandidatesReady: "检索完成，候选已更新。",
+    torrentPreferenceCounts: "符合偏好 {matching} 项 · 其它候选 {other} 项",
+    torrentTargetUnverified: "暂时无法核对保存目录，请检查收藏库连接后重试。",
+    torrentSeriesLayoutConflict: "这个系列已有独立目录。请在收藏库的目录整理中归并系列，然后再下载新作品。",
+    aniRssRefresh: "Ani-RSS 后台资源检索",
+    taskRetrying: "等待自动重试",
+    taskRecovered: "已恢复",
+    taskFailedChecks: "连续 {count} 次检查未完成",
+    taskNextCheck: "预计下次检查 {time}",
+    taskRecoveredAt: "恢复于 {time}",
+    torrentIndexFailed: "候选整理未完成，请稍后重试。",
+    catalogTemporarilyBusy: "作品资料暂忙，请稍后重试。",
     searchPoolNow: "检索 Torrent", torrentSearchPartial: "部分来源暂不可用，可稍后重试。", torrentSearchFailed: "检索未完成，请检查网络后重试。", torrentSearchProgress: "已查询 {done} / {total} 个来源 · 找到 {found} 项",
-    searchAniRss: "通过 Ani-RSS 查询资源",
+    searchAniRss: "通过 Ani-RSS 查询",
+    subscribeViaAniRss: "使用 Ani-RSS 订阅",
+    collectionViaAniRss: "交给 Ani-RSS 下载",
+    searchingAniRss: "正在查询 Ani-RSS…",
+    aniRssRequiresConnection: "请先在设置中连接 Ani-RSS。",
+    connectResourceService: "打开连接设置",
+    adminConnectResourceService: "请管理员在连接设置中配置 {service}。",
+    serviceAddressHint: "填写 AnimeMachine 能访问的地址。Docker 中请使用同一网络的容器名或设备的局域网地址。",
+    submitTorrent: "提交到 qBittorrent",
+    resourceCandidates: "可选 Torrent",
+    torrentStoppedReady: "已加入 qBittorrent。",
+    torrentTasks: "下载任务",
+    torrentTaskStopped: "待开始", torrentTaskPaused: "已暂停", torrentTaskQueued: "排队中",
+    torrentTaskWaiting: "等待资源", torrentTaskDownloading: "下载中", torrentTaskComplete: "下载完成",
+    torrentTaskCheckingLibrary: "正在核对入库文件", torrentTaskUnfiled: "已下载，文件未入库",
+    torrentTaskUnfiledHelp: "请在 qBittorrent 中检查此任务的保存位置，并核对设置中的 qBittorrent 收藏库路径。",
+    torrentTaskMissing: "任务已移除", torrentTaskError: "下载异常", torrentTaskUnknown: "状态待核对",
+    torrentStart: "开始下载", torrentResume: "继续下载", torrentStartSelected: "开始所选下载",
+    torrentStarting: "正在启动下载…", torrentWakeStart: "临时唤醒并开始",
+    torrentStartUnverified: "无法确认任务的原下载计划，请在 qBittorrent 中核对。",
+    torrentStartChanged: "任务的目录或文件已改变，请在 qBittorrent 中核对。",
+    torrentStartNotReady: "下载器暂时无法启动该任务，请核对下载器中的状态。",
+    torrentStartMissing: "qBittorrent 中找不到这个任务。",
+    torrentStartBusy: "收藏库或下载器正在处理其它工作，请稍后重试。",
+    torrentStartUnconfirmed: "暂时无法确认是否已开始，可刷新任务状态。",
+    torrentUploadSelect: "种子已匹配，确认后即可提交。",
+    planLibrarySleeping: "Torrent 任务需等收藏库恢复后再提交。可先处理 Ani-RSS 订阅。",
+    wakeAndSubmit: "临时唤醒并提交",
+    preloadFailureCount: "失败 {count} 项",
+    wakeAndPreview: "临时唤醒并预览 Torrent",
+    checkSubmission: "查看提交结果",
+    submissionPending: "任务仍在处理，可查看提交结果。",
+    torrentSubmitFailed: "提交未完成。请检查下载器和保存目录后重试。",
+    torrentDownloadSettingsChanged: "连接或保存目录已更改，请重新生成任务。",
+    torrentPlanStale: "保存目录中的文件已变化，请重新选择并提交。",
+    qbtSubmitUnreachable: "无法连接 qBittorrent。请检查「设置 → 连接」中的地址和下载器状态。",
+    qbtSubmitAuthFailed: "qBittorrent 拒绝连接。请检查「设置 → 连接」中的凭据。",
+    qbtSubmitListFailed: "暂时无法核对 qBittorrent 的任务清单，请稍后重试。",
+    qbtSubmitConflict: "qBittorrent 已有相同种子或使用了该保存目录。请先核对已有任务。",
+    qbtLibraryPathUnavailable: "无法打开 qBittorrent 的收藏库路径。请在设置中填写 qBittorrent 能看到的路径。使用 Docker 时，请填写 qBittorrent 容器内的路径。",
+    qbtLibraryPathMismatch: "qBittorrent 和 AnimeMachine 看到的收藏库不同。请检查路径或 Docker 挂载，让两者指向同一个收藏库。",
+    qbtManagedPathHint: "qBittorrent 无法打开收藏库路径。请修正部署配置中的 ANM_QBT_LIBRARY_DIR 后重新部署。",
     aniRssManaged: "Ani-RSS 已订阅",
     aniRssResources: "Ani-RSS 资源可用",
     aniRssMode: "资源调用模式",
@@ -463,7 +526,7 @@ const i18n = {
     aniRssApiKeyHint: "密钥单独保存，重启后仍可用；部署配置中的密钥优先。",
     aniRssCredentialConfigured: "API Key 已保存到受限凭据存储。",
     aniRssMediaPath: "Ani-RSS 媒体路径",
-    aniRssSyncMinutes: "状态同步间隔（分钟）",
+    aniRssSyncMinutes: "闲置同步间隔（分钟）",
     aniRssHint: "此模式只控制资源查询与规划；订阅和 API 媒体状态仍按同步间隔更新。连接无效时自动停用远端资源，恢复后使用所选模式；媒体目录始终只读。",
     searchPoolRunning: "正在检索资源池…",
     searchPoolDone: "检索完成，已更新可用资源",
@@ -501,7 +564,7 @@ const i18n = {
     settingsSectionsLabel: "设置分区",
     remotePlaybackSource: "Ani-RSS 远程播放",
     playbackSource: "播放来源",
-    playbackEdition: "播放版本",
+    playbackEdition: "播放版本", playbackSegment: "集数范围", playbackJump: "跳转到集数", playbackJumpGo: "跳转", playbackUnnumbered: "未编号文件",
     playbackAutomatic: "自动选择",
     indexingLocalMedia: "正在识别本地视频…",
     offlineUpdate: "上传离线升级包",
@@ -552,6 +615,7 @@ const i18n = {
     potplayerInstall: "安装扩展以记忆播放进度", potplayerHint: "仅 PotPlayer 需要。安装扩展后可记录位置并续播；未安装时正常播放，只记录集数。", viewingPosition: "播放位置（时:分:秒）",
     radar: "新作雷达",
     radarPrevious: "上季度", radarCurrent: "本季度", radarNext: "下季度",
+    radarContinuing: "超长篇",radarContinuingTab: "超长篇",radarContinuingEmpty: "暂无符合条件的超长篇 TV 作品。",
     viewingUnavailable: "观看记录暂不可用", radarUnwatched: "有新集待看", radarTitleColumn: "标题", radarProgress: "最新 / 总集数", radarUpdated: "新集更新时间",
     radarStart: "开始时间", radarWatched: "已看集数", radarBdRelease: "BD", radarResourceRelease: "资源", radarSearch: "检索本季度资源", radarSearchProgress: "已检索 {done} / {total} · 失败 {failed}",
     episodeUpdated: "第{episode}集",
@@ -586,8 +650,8 @@ const i18n = {
     reshuffle: "重新随机",
     perPage: "每页",
     hideWork: "隐藏作品", hiddenWorks: "已隐藏作品", workHidden: "已隐藏", restoreWork: "还原显示", noHiddenWorks: "没有已隐藏作品。",
-    hiddenWorksHint: "隐藏仅影响当前账号的列表和一键继续观看，原订阅与下载保持不变。", findRecords: "搜索记录", resourcePickHint: "选择下方资源，然后核对并提交。", resourceUnmappedHint: "已取得资源，但尚未确认作品匹配；暂不能提交下载。",
-    resourceExcludedHint: "资源与当前偏好不符。可选择允许强行下载的资源，查看提示后继续。", logInfo: "信息", logWarning: "警告", logError: "错误", logAll: "全部记录", logProblems: "警告与错误", technicalDetails: "技术详情", historySource: "原位置", historyTarget: "目标位置", logTaskStatus: "后台任务状态", logTaskComplete: "后台任务已完成", logTaskFailed: "任务未完成",
+    hiddenWorksHint: "隐藏仅影响当前账号的列表和一键继续观看，原订阅与下载保持不变。", findRecords: "搜索记录", resourceUnmappedHint: "已取得资源，但尚未确认作品匹配；暂不能提交下载。",
+    logInfo: "信息", logWarning: "警告", logError: "错误", logAll: "全部记录", logProblems: "警告与错误", technicalDetails: "技术详情", historySource: "原位置", historyTarget: "目标位置", logTaskStatus: "后台任务状态", logTaskComplete: "后台任务已完成", logTaskFailed: "任务未完成",
     previous: "上一页",
     next: "下一页",
     priorityDimensions: "优选维度（从上到下）",
@@ -609,7 +673,7 @@ const i18n = {
     archiveImporting: "正在导入并核验底包…",
     repairMetadata: "检查并补全作品资料",
     repairMetadataHint: "批量补充本地缺失或明显异常的元数据。",
-    auditLibraryHint: "重新扫描目录并评估已有内容的完整度。",
+    auditLibraryHint: "查找新文件，更新作品识别与收藏完整度，不移动文件。",
     archiveReady: "动画底库",
     torrentAssets: "个 Torrent 资源",
     archiveChecking: "正在检查底库更新…", archivePreparing: "正在准备新版底库…", archiveMerging: "正在合并更新资料…",
@@ -633,11 +697,23 @@ const i18n = {
     diagnosticsHint: "查看当前运行状态、网络连接和近期结果。",
     systemHealth: "系统健康",
     systemHealthHint: "网络、图片和播放详情可在“诊断”中查看。",
+    radarLongEnable: "启用超长篇",
+    radarLongDisable: "停用超长篇",
+    libraryMore: "更多操作",
+    healthInfo: "提示",
+    healthCheckingRoutes: "正在尝试备用来源",
+    scheduleFirst: "等待首集资源",
+    scheduleGuard: "播出结束后的补查",
+    taskPartial: "部分未完成",
+    taskFailedCount: "{count} 项未完成，可重试",
+    advancedPlayback: "会话与直连路径设置",
+    customNetworkSources: "自定义来源",
+    taskPlanHint: "按下次检查时间显示最近的 50 项；网络恢复或其它任务完成后会继续执行。",
     healthLoading: "正在汇总运行状态…",
     healthOverallNormal: "系统主要链路正常",
     healthOverallWarning: "存在需要关注的运行状态",
     healthNormal: "正常",
-    healthWarning: "警告",
+    healthWarning: "需要处理",
     healthNetwork: "网络",
     healthAniRss: "Ani-RSS",
     healthQbittorrent: "qBittorrent",
@@ -786,10 +862,9 @@ const i18n = {
     archiveManifestEndpoints: "Archive 清单端点（每行一个）",
     archiveAssetProxies: "Archive 文件代理模板（每行一个，使用 {url}）",
     bangumiApiEndpoints: "Bangumi API 端点（每行一个）",
-    metadataNetworkHint: "按健康与延迟自动选择，失败后冷却并切换；支持系统代理。Archive 文件无论来自何处都必须通过官方 SHA-256。",
+    metadataNetworkHint: "自动选择可用来源与网络线路；通常无需修改。下载的底包会自动校验。",
     metadataEndpointsRequired: "Archive 清单和 Bangumi API 至少各保留一个端点。",
-    connectionHint:
-      "联合部署会自动连接服务。带“部署设置”标记的选项在部署文件中修改，重新启动后生效。",
+    connectionHint: "联合部署会自动连接组件；连接已有服务时，填写其地址和登录凭据。",
     deploymentManaged: "部署设置",
     endpoint: "服务地址",
     qbtApiKey: "API Key",
@@ -803,7 +878,8 @@ const i18n = {
     localLibrarySettings: "本地收藏库",
     librarySleepStart: "开始时间",
     librarySleepEnd: "结束时间",
-    librarySleepHint: "按运行设备的本地时间，可跨午夜。期间暂停本地库探测、扫描、播放及写入，保留缓存状态；Ani-RSS 和其它路径的外部库继续运行。",
+    librarySleepHint: "按运行设备的本地时间，可跨午夜。期间暂停本地库探测、扫描、新播放及写入，正在播放的本集可继续；Ani-RSS 和其它路径的外部库继续运行。",
+    librarySleepPending: "休眠等待当前播放结束",
     librarySleeping: "本地收藏库休眠中；时段结束后自动恢复访问。",
     qbtLibraryPath: "qBittorrent 保存路径",
     testConnection: "测试连接",
@@ -821,7 +897,7 @@ const i18n = {
       "只读取文件名、路径、大小和修改时间，不写入外部媒体库；ani-rss 是常见的兼容来源之一。",
     playbackConnection: "外部播放器",
     preferDirectPaths: "优先使用播放器可访问的 SMB / NFS 路径",
-    playbackPublicUrl: "外部设备访问 AnimeMachine 的地址（可留空）",
+    playbackPublicUrl: "播放器访问 AnimeMachine 的地址（通常留空）",
     playlistTtl: "播放会话空闲失效时间（秒）",
     playlistMaximum: "播放会话最长有效时间（秒）",
     directPathMappings: "直连路径映射（每行：容器路径 => 播放器路径）",
@@ -841,8 +917,66 @@ const i18n = {
     noHistory: "暂无用户内容变更记录。",
     historyMove: "移动",
     historyCreate: "建立目录", historyOther: "目录操作",
-    layoutPreview: "目录调整预览", layoutPreviewHint: "核对作品命名、日语版标题与附属短篇归属。", layoutPreviewExport: "下载预览",
+    layoutPreview: "整理文件目录", layoutPreviewHint: "预览移动、合并或拆分方案，确认后执行。", layoutPreviewExport: "下载预览",
+    migrationManual: "选择目录或文件", migrationRecent: "整理记录", migrationSource: "原目录或文件", migrationTarget: "目标目录",
+    migrationBrowse: "浏览", migrationParent: "上一级", migrationChooseFolder: "选择此目录", migrationNewName: "新目录名（可选）",
+    migrationNewNameHint: "留空时放入所选目录；文件的原始名称保留。", migrationAdd: "加入整理清单",
+    migrationCopy: "保留原文件，复制到新目录", migrationPrepare: "预览所选变更", migrationExecute: "确认执行", migrationRollback: "撤回整理", migrationBack: "返回清单",
+    migrationSummary: "{count} 个文件 · 保留 {kept} 个同内容文件 · {conflicts} 个冲突", migrationProgress: "正在整理 {done} / {total}",
+    migrationComplete: "整理完成，可重新打开播放列表。", migrationReverted: "已撤回整理。", migrationSelect: "选择要整理的项目，先预览变更。",
+    migrationConfirm: "按预览整理 {count} 个文件？", migrationUndoConfirm: "将本次整理的文件恢复到原位置？", migrationResume: "继续整理",
+    migrationReady: "待整理", migrationKeep: "原文件与目标文件均保留", migrationConflict: "同名文件内容不同", migrationEmpty: "暂无整理记录。", migrationManualReason: "手动指定",
+    migrationError: "整理未完成。请检查目录连接和可用空间，然后从整理记录中重试。", migrationChanged: "文件或目录已变化，请重新预览。",
+    migrationSpace: "目标磁盘空间不足，请更换目标目录或释放空间后重试。",
+    migrationTruncated: "显示前 200 个文件。下载预览可查看完整清单。",
+    migrationProtected: "这些文件正在由下载组件管理，请先保留原位置或选择复制。", migrationInvalid: "请选择本地库内的原文件、目标目录和对应作品。",
+    migrationTargetProtected: "下载组件正在使用目标目录，请选择其它目录或等待相关任务完成。",
+    migrationManaged:"将暂停对应的 qBittorrent 任务，整理后同步保存位置并恢复原状态。", migrationProviderFailed:"请恢复下载组件连接，再从整理记录继续或撤回。已有文件保留。", migrationBusy:"目录正在整理，请在完成或撤回后再修改相关连接。",
+    migrationProviderChecking:"下载组件正在校验整理后的文件…",migrationProviderSyncing:"正在同步下载组件…",migrationProviderPending:"下载任务尚未就绪。请等待校验完成或处理下载组件中的提示，再从整理记录重试。",
+    migrationProviderWarning:"已恢复文件位置；下载组件校验未通过，对应任务保持暂停，请核对文件。",
+    batchEpisodes: "批量调整集号",
+    batchFirst: "原起始集",
+    batchTarget: "调整后起始集",
+    batchBefore: "原集号",
+    batchAfter: "调整后",
+    batchUndo: "撤回本次修正",
+    batchApply: "保存批量修正",
+    batchHistory: "批量修正记录",
+    batchSummary: "将调整 {count} 个文件；{skipped} 个无集号文件保留原记录。",
+    batchChooseWork: "请先选择对应作品，再预览集号变化。",
+    batchExpired: "预览已失效，请重新预览后保存。",
+    batchNoNumber: "此目录没有已识别集号，请先单独填写集数。",
+    batchMixed: "此目录包含多个作品，请分别选择文件修正。",
+    batchPreviewLimit: "显示前 100 项，完整对应关系可下载预览。",
+    editionOrganize: "生成整理清单",
+    editionOrganizeHint: "选择要整理的版本。其它版本和未选附件保留原位，文件不会自动删除。",
+    libraryReview: "处理识别与版本",
+    libraryReviewHint: "集中核对作品识别、集数和版本，不会自动移动文件。",
+    reviewMatching: "未识别文件",
+    reviewNumbering: "集号待核对",
+    reviewCompleteness: "完整性待核对",
+    reviewEditions: "多个版本",
+    reviewSearch: "搜索作品或目录",
+    reviewOpen: "查看并处理",
+    reviewEmpty: "当前分类没有待处理项目。",
+    reviewLimit: "还有更多项目，可继续载入或搜索。",
+    taskPlanned: "已安排的资源检查",
+    taskNext: "下次检查：{time}",
+    scheduleSoon: "等待后台执行",
+    scheduleWeekly: "等待下一集预计更新时段",
+    scheduleRelease: "按发行日期与观察周期检查",
+    scheduleGroup: "等待所选资源组更新",
+    scheduleCollection: "按收藏维护周期检查",
+    scheduleRetry: "连接或检索暂不可用，稍后重试",
+    editionReview:"比较收藏版本", editionReviewHint:"对照不同版本的集数与规格，查看整理建议。", editionReviewSearch:"搜索收藏作品",
+    editionReviewBasis:"对照已扫描的正片集数、来源、分辨率和容量，生成整理建议。",
+    editionReviewPrimary:"可优先使用 {edition}，其它版本可单独保留。", editionReviewComplementary:"各版本包含互补集数，建议一并保留。",
+    editionReviewUncertain:"部分文件尚未识别集数，建议核对后再整理。", editionReviewEpisodes:"已识别集数",editionReviewUnique:"独有集数",
+    editionReviewSize:"容量", editionReviewFolders:"所在目录", editionReviewPreferred:"建议优先",editionReviewUnknown:"{count} 个未编号文件",
+    editionReviewProgress:"已比较 {count} 部作品 · 找到 {matches} 部多版本作品",editionReviewEmpty:"未发现多版本作品。可先核验本地资源，或更换搜索条件。",
+    editionReviewFiles:"正片文件",editionReviewMovie:"按来源、规格和所在目录核对各版本。",editionReviewDuplicates:"部分集数对应多个文件，请先核对版本。",editionReviewDuplicateFiles:"另外 {count} 个同集文件",
     layoutPreviewCurrent: "当前目录", layoutPreviewProposed: "建议目录", layoutPreviewReason: "原因", layoutPreviewName: "命名规范",
+    layoutPreviewSeries: "归入同一系列",
     layoutPreviewSupplement: "附属短篇", layoutPreviewOwner: "主作品目录待确认", layoutPreviewConflict: "目标已存在，需核对内容",
     layoutPreviewDone: "已检查 {examined} 个目录 · {count} 项建议", layoutPreviewUnavailable: "请连接本地库后重试。",
     torrentSearchBusy: "正在处理其它检索，请稍后重试。", torrentRequiresQbt: "请先在设置中连接 qBittorrent。",
@@ -852,10 +986,10 @@ const i18n = {
     restoreHistory: "恢复",
     refresh: "刷新",
     noLogs: "暂无重要日志。",
-    auditLibrary: "核验全部本地资源",
+    auditLibrary: "扫描已有收藏",
     auditStarted: "本地资源核验已在后台分批启动。",
     createPlaceholders: "建立订阅目录",
-    createPlaceholdersHint: "为已订阅作品建立占位目录，沿用本地库已有目录。",
+    createPlaceholdersHint: "只为已订阅作品建立空目录，不下载或移动文件。",
     placeholdersProgress: "已处理 {done}/{total} · 新建 {created} · 已有 {existing}",
     placeholdersResult: "新建 {created} · 已有 {existing} · 跳过 {skipped} · 失败 {failed}",
     placeholdersConnectionRequired: "请在设置中连接可读写的本地库后重试。",
@@ -972,13 +1106,14 @@ const i18n = {
     aboutComponents: "Connect Ani-RSS, qBittorrent and existing media folders to view releases, tasks and your collection in one place.",
     backgroundTasks: "Background tasks",
     tasksEmpty: "No background tasks.",
+    taskScheduleUnavailable: "Scheduled checks are unavailable. See Logs in Settings.",
     taskRunning: "Running",
     taskComplete: "Completed",
     taskFailed: "Failed",
     taskInterrupted: "Interrupted",
     taskPaused: "Paused",
     taskRetry: "Retry",
-    taskRetryHint: "Retry unfinished tasks. Completed work is retained according to each task’s rules.",
+    taskRetryHint: "Tasks continue in the background. Retry unfinished tasks when needed.",
     mediaCorrections: "Correct media matches",
     mediaCorrectionsHint: "Link scanned files to a title and adjust episode numbers. Only identification records change; media files stay in place.",
     mediaCorrectionsShort: "Match unidentified files and correct titles or episodes.",
@@ -1166,7 +1301,6 @@ const i18n = {
     external: "External source (read-only)",
     selectedWorks: "works selected",
     clear: "Clear",
-    previewPlan: "Preview download plan",
     enableSubscription: "Enable subscription",
     subscriptionPlan: "Subscription preview",
     mixedPlan: "Subscriptions and downloads",
@@ -1174,12 +1308,11 @@ const i18n = {
     torrents: "Resources",
     reloadList: "Reload",
     collectorWorkSearch: "Search releases for a work", collectorSearchLimits: "Search limits", collectorMaxResults: "Maximum saved releases", collectorTimeout: "Time limit (seconds)", collectorPool: "Torrent pool", collectorMonitor: "Scan the pool on a schedule", collectorCollection: "Collect Torrents automatically", collectorHistory: "Include older releases", collectorHint: "Per-work search is built in. Automatic collection uses the Torrent Collector service in Compose. Admission and ranking follow your General and Release group preferences.", collectorSourcesRequired: "Select at least one Torrent search source.",
-    aniRssSubscriptionResources: "Ani-RSS subscriptions", torrentResources: "Torrent downloads", exactResourceHint: "The subscription will use only the selected group and version.", resourceVariantChanged: "Release options changed. Select a current version.",
+    aniRssSubscriptionResources: "Ani-RSS subscriptions", torrentResources: "Torrent downloads", resourceVariantChanged: "Release options changed. Select a current version.",
     noTorrent: "No resources found yet. Try searching again.",
     excludedSourceClass: "Source type mismatch",
     excludedSerialProfile: "Language mismatch",
     forceSubscribe: "Subscribe anyway",
-    forceDownload: "Download anyway",
     forcePolicyNotice: "This selection uses resources excluded by your preferences. Your settings stay unchanged.",
     excludedResourceGroup: "Release group mismatch",
     excludedResourceVariant: "Release variant not selected",
@@ -1188,8 +1321,71 @@ const i18n = {
     excludedScope: "Work scope mismatch",
     excludedManifest: "File mapping mismatch",
     excludedPolicy: "Policy mismatch",
+    torrentPreparing: "Checking local candidates…",
+    torrentChecked: "{count} torrents checked",
+    uploadTorrent: "Upload torrent",
+    torrentUploadChecking: "Checking the torrent…",
+    torrentUploadInvalid: "This file could not be read. Choose a valid .torrent file.",
+    torrentUploadMismatch: "The torrent could not be matched to this title. Check the title and season.",
+    torrentUploadUnavailable: "This torrent could not be prepared. Try again in a moment.",
+    torrentUploadRelated: "This torrent matches a related title",
+    torrentRelatedResults: "Torrents for related titles",
+    torrentAlreadySubmitted: "This torrent has already been submitted.",
+    torrentCandidatesReady: "Search complete. Candidates updated.",
+    torrentPreferenceCounts: "Matching preferences {matching} · Other candidates {other}",
+    torrentTargetUnverified: "The destination could not be verified. Check your library connection and try again.",
+    torrentSeriesLayoutConflict: "This series already uses a separate folder. Group its titles using the library organizer, then try the download again.",
+    aniRssRefresh: "Ani-RSS background search",
+    taskRetrying: "Waiting to retry",
+    taskRecovered: "Recovered",
+    taskFailedChecks: "{count} consecutive unsuccessful checks",
+    taskNextCheck: "Estimated next check {time}",
+    taskRecoveredAt: "Recovered {time}",
+    torrentIndexFailed: "Could not finish preparing the results. Please try again.",
+    catalogTemporarilyBusy: "The catalog is busy. Please try again shortly.",
     searchPoolNow: "Search Torrents", torrentSearchPartial: "Some sources are unavailable. Try again later.", torrentSearchFailed: "Search did not complete. Check your connection and retry.", torrentSearchProgress: "Checked {done} / {total} sources · Found {found}",
     searchAniRss: "Search via Ani-RSS",
+    subscribeViaAniRss: "Subscribe via Ani-RSS",
+    collectionViaAniRss: "Download via Ani-RSS",
+    searchingAniRss: "Searching Ani-RSS…",
+    aniRssRequiresConnection: "Connect Ani-RSS in Settings first.",
+    connectResourceService: "Open connection settings",
+    adminConnectResourceService: "Ask an administrator to connect {service} in Settings.",
+    serviceAddressHint: "Use an address reachable from AnimeMachine. In Docker, use a container name on the same network or the device’s LAN address.",
+    submitTorrent: "Send to qBittorrent",
+    resourceCandidates: "Torrent results",
+    torrentStoppedReady: "Added to qBittorrent.",
+    torrentTasks: "Download tasks",
+    torrentTaskStopped: "Ready to start", torrentTaskPaused: "Paused", torrentTaskQueued: "Queued",
+    torrentTaskWaiting: "Waiting for peers", torrentTaskDownloading: "Downloading", torrentTaskComplete: "Download complete",
+    torrentTaskCheckingLibrary: "Checking library files", torrentTaskUnfiled: "Downloaded, missing from library",
+    torrentTaskUnfiledHelp: "Check this task’s save location in qBittorrent and the qBittorrent library path in Settings.",
+    torrentTaskMissing: "Task removed", torrentTaskError: "Download error", torrentTaskUnknown: "Status unconfirmed",
+    torrentStart: "Start download", torrentResume: "Resume download", torrentStartSelected: "Start selected downloads",
+    torrentStarting: "Starting downloads…", torrentWakeStart: "Wake and start once",
+    torrentStartUnverified: "The original download plan could not be verified. Check the task in qBittorrent.",
+    torrentStartChanged: "The save folder or file selection changed. Check the task in qBittorrent.",
+    torrentStartNotReady: "The downloader could not start this task. Check its status in qBittorrent.",
+    torrentStartMissing: "This task could not be found in qBittorrent.",
+    torrentStartBusy: "The library or downloader is busy. Try again shortly.",
+    torrentStartUnconfirmed: "The start could not be confirmed. You can refresh the task status.",
+    torrentUploadSelect: "Torrent matched. Review your selection before sending it.",
+    planLibrarySleeping: "Torrent tasks can be submitted when the library wakes. You can handle Ani-RSS subscriptions now.",
+    wakeAndSubmit: "Wake and submit once",
+    preloadFailureCount: "{count} failed",
+    wakeAndPreview: "Wake and preview Torrents",
+    checkSubmission: "Check submission",
+    submissionPending: "The tasks are still processing. You can check the result.",
+    torrentSubmitFailed: "Submission could not finish. Check the downloader and save folder, then try again.",
+    torrentDownloadSettingsChanged: "The connection or save folder changed. Create the task again.",
+    torrentPlanStale: "Files in the save folder changed. Select the release and submit again.",
+    qbtSubmitUnreachable: "Could not connect to qBittorrent. Check its status and address in Settings → Connections.",
+    qbtSubmitAuthFailed: "qBittorrent rejected authentication. Check the credentials in Settings → Connections.",
+    qbtSubmitListFailed: "Could not verify the qBittorrent task list. Try again shortly.",
+    qbtSubmitConflict: "qBittorrent already has this torrent or uses its save folder. Check the existing task first.",
+    qbtLibraryPathUnavailable: "The qBittorrent library path could not be opened. Enter a path qBittorrent can see in Settings. For Docker, use the path inside the qBittorrent container.",
+    qbtLibraryPathMismatch: "qBittorrent and AnimeMachine see different libraries. Check the paths or Docker mounts so both point to the same library.",
+    qbtManagedPathHint: "qBittorrent could not open the library path. Correct ANM_QBT_LIBRARY_DIR in your deployment configuration and redeploy.",
     aniRssManaged: "Ani-RSS subscribed",
     aniRssResources: "Ani-RSS resources available",
     aniRssMode: "Resource routing mode",
@@ -1200,7 +1396,7 @@ const i18n = {
     aniRssApiKeyHint: "Keys are stored separately and remain available after restart. Deployment credentials take precedence.",
     aniRssCredentialConfigured: "API key saved to restricted credential storage.",
     aniRssMediaPath: "Ani-RSS media path",
-    aniRssSyncMinutes: "State sync interval (minutes)",
+    aniRssSyncMinutes: "Idle sync interval (minutes)",
     aniRssHint: "This mode controls resource discovery and planning only; subscriptions and API media state still refresh on the sync interval. An unavailable connection disables remote resources until recovery. Media access is always read-only.",
     searchPoolRunning: "Searching the torrent pool…",
     searchPoolDone: "Search complete; available sources updated",
@@ -1238,7 +1434,7 @@ const i18n = {
     settingsSectionsLabel: "Settings sections",
     remotePlaybackSource: "Ani-RSS remote playback",
     playbackSource: "Playback source",
-    playbackEdition: "Edition",
+    playbackEdition: "Edition", playbackSegment: "Episode range", playbackJump: "Go to episode", playbackJumpGo: "Go", playbackUnnumbered: "Unnumbered files",
     playbackAutomatic: "Automatic",
     indexingLocalMedia: "Identifying local videos…",
     offlineUpdate: "Upload offline update",
@@ -1289,6 +1485,7 @@ const i18n = {
     potplayerInstall: "Install progress extension", potplayerHint: "PotPlayer only. Install the extension to save positions and resume. Without it, playback works and records episodes only.", viewingPosition: "Position (hours:minutes:seconds)",
     radar: "Release radar",
     radarPrevious: "Previous season", radarCurrent: "Current season", radarNext: "Next season",
+    radarContinuing: "Long-running series",radarContinuingTab: "Long-running",radarContinuingEmpty: "No long-running TV series found.",
     viewingUnavailable: "Viewing records are unavailable", radarUnwatched: "New episodes to watch", radarTitleColumn: "Title", radarProgress: "Latest / total episodes", radarUpdated: "Episode updated",
     radarStart: "Start date", radarWatched: "Watched episode", radarBdRelease: "BD", radarResourceRelease: "Release", radarSearch: "Search this season's releases", radarSearchProgress: "Checked {done} / {total} · Failed {failed}",
     episodeUpdated: "Ep. {episode}",
@@ -1323,8 +1520,8 @@ const i18n = {
     reshuffle: "Reshuffle",
     perPage: "Per page",
     hideWork: "Hide title", hiddenWorks: "Hidden titles", workHidden: "Hidden", restoreWork: "Show again", noHiddenWorks: "No hidden titles.",
-    hiddenWorksHint: "Hiding affects this account’s lists and Continue watching. Subscriptions and downloads remain unchanged.", findRecords: "Search records", resourcePickHint: "Select a release below, then review and confirm.", resourceUnmappedHint: "Releases were saved, but their title match has not been confirmed. Downloads are not available yet.",
-    resourceExcludedHint: "These releases do not match your preferences. Select an overridable release and review its warning to continue.", logInfo: "Information", logWarning: "Warning", logError: "Error", logAll: "All records", logProblems: "Warnings and errors", technicalDetails: "Technical details", historySource: "From", historyTarget: "To", logTaskStatus: "Background task status", logTaskComplete: "Background task completed", logTaskFailed: "Task did not complete",
+    hiddenWorksHint: "Hiding affects this account’s lists and Continue watching. Subscriptions and downloads remain unchanged.", findRecords: "Search records", resourceUnmappedHint: "Releases were saved, but their title match has not been confirmed. Downloads are not available yet.",
+    logInfo: "Information", logWarning: "Warning", logError: "Error", logAll: "All records", logProblems: "Warnings and errors", technicalDetails: "Technical details", historySource: "From", historyTarget: "To", logTaskStatus: "Background task status", logTaskComplete: "Background task completed", logTaskFailed: "Task did not complete",
     previous: "Previous",
     next: "Next",
     priorityDimensions: "Ranking dimensions (top to bottom)",
@@ -1346,7 +1543,7 @@ const i18n = {
     archiveImporting: "Importing and verifying catalog base…",
     repairMetadata: "Check and complete metadata",
     repairMetadataHint: "Batch-fill missing or clearly inconsistent local metadata.",
-    auditLibraryHint: "Rescan directories and reassess completeness of existing content.",
+    auditLibraryHint: "Find new files and update matches and coverage without moving files.",
     archiveReady: "Catalog base",
     torrentAssets: "torrent assets",
     archiveChecking: "Checking for a catalog update…", archivePreparing: "Preparing the new catalog…", archiveMerging: "Applying catalog changes…",
@@ -1370,11 +1567,23 @@ const i18n = {
     diagnosticsHint: "View current system status, connections, and recent results.",
     systemHealth: "System health",
     systemHealthHint: "See Diagnostics for network, image and playback details.",
+    radarLongEnable: "Enable long-running",
+    radarLongDisable: "Disable long-running",
+    libraryMore: "More actions",
+    healthInfo: "Information",
+    healthCheckingRoutes: "Trying alternative sources",
+    scheduleFirst: "Waiting for the first episode",
+    scheduleGuard: "Checking for additional episodes",
+    taskPartial: "Partially complete",
+    taskFailedCount: "{count} unfinished; retry available",
+    advancedPlayback: "Session and direct-path settings",
+    customNetworkSources: "Custom sources",
+    taskPlanHint: "Shows up to 50 upcoming checks. Work continues as connectivity returns or other tasks finish.",
     healthLoading: "Summarizing runtime status…",
     healthOverallNormal: "Core system paths are healthy",
     healthOverallWarning: "Some runtime states need attention",
     healthNormal: "Normal",
-    healthWarning: "Warning",
+    healthWarning: "Needs attention",
     healthNetwork: "Network",
     healthAniRss: "Ani-RSS",
     healthQbittorrent: "qBittorrent",
@@ -1523,10 +1732,9 @@ const i18n = {
     archiveManifestEndpoints: "Archive manifest endpoints (one per line)",
     archiveAssetProxies: "Archive asset proxy templates (one per line; use {url})",
     bangumiApiEndpoints: "Bangumi API endpoints (one per line)",
-    metadataNetworkHint: "Chooses by health and latency, cools down failures, and honors the system proxy. Every Archive asset must pass the official SHA-256.",
+    metadataNetworkHint: "Available sources and network routes are chosen automatically. Defaults usually work; downloaded catalogs are verified.",
     metadataEndpointsRequired: "Keep at least one Archive manifest and one Bangumi API endpoint.",
-    connectionHint:
-      "Bundled services connect automatically. Options marked Deployment are managed in your deployment file; restart after changing them.",
+    connectionHint: "Bundled services connect automatically. Enter the address and credentials to connect existing services.",
     deploymentManaged: "Deployment",
     endpoint: "Endpoint",
     qbtApiKey: "API Key",
@@ -1540,7 +1748,8 @@ const i18n = {
     localLibrarySettings: "Local library",
     librarySleepStart: "Start time",
     librarySleepEnd: "End time",
-    librarySleepHint: "Uses the host's local time and can cross midnight. Local library probes, scans, playback and writes pause while cached status remains visible. Ani-RSS and external libraries at other paths continue running.",
+    librarySleepHint: "Uses the host's local time and can cross midnight. Local probes, scans, new playback and writes pause; the current episode can finish. Ani-RSS and external libraries at other paths continue running.",
+    librarySleepPending: "Quiet hours are waiting for the current episode to finish",
     librarySleeping: "The local library is sleeping. Access resumes when quiet hours end.",
     qbtLibraryPath: "qBittorrent save path",
     testConnection: "Test connection",
@@ -1558,7 +1767,7 @@ const i18n = {
         "Reads names, paths, sizes and modification times without writing to the external library. ani-rss is one common compatible source.",
     playbackConnection: "External players",
     preferDirectPaths: "Prefer player-accessible SMB / NFS paths",
-    playbackPublicUrl: "AnimeMachine URL reachable by external devices (optional)",
+    playbackPublicUrl: "AnimeMachine address for players (usually leave blank)",
     playlistTtl: "Playback idle timeout (seconds)",
     playlistMaximum: "Maximum playback session lifetime (seconds)",
     directPathMappings: "Direct path mappings (one per line: container path => player path)",
@@ -1580,8 +1789,66 @@ const i18n = {
     noHistory: "No user-content changes yet.",
     historyMove: "Move",
     historyCreate: "Create folder", historyOther: "Folder operation",
-    layoutPreview: "Preview folder changes", layoutPreviewHint: "Review names, Japanese edition titles and companion shorts.", layoutPreviewExport: "Download preview",
+    layoutPreview: "Organize folders", layoutPreviewHint: "Preview moves, merges or separation, then confirm to apply.", layoutPreviewExport: "Download preview",
+    migrationManual: "Choose folders or files", migrationRecent: "Organization history", migrationSource: "Source folder or file", migrationTarget: "Destination folder",
+    migrationBrowse: "Browse", migrationParent: "Up one level", migrationChooseFolder: "Choose this folder", migrationNewName: "New folder name (optional)",
+    migrationNewNameHint: "Leave blank to use the chosen folder. Original filenames are kept.", migrationAdd: "Add to list",
+    migrationCopy: "Keep originals and copy", migrationPrepare: "Preview selected changes", migrationExecute: "Apply changes", migrationRollback: "Undo organization", migrationBack: "Back to list",
+    migrationSummary: "{count} files · {kept} identical files kept · {conflicts} conflicts", migrationProgress: "Organizing {done} / {total}",
+    migrationComplete: "Organization complete. Reopen playback to use the updated paths.", migrationReverted: "Organization undone.", migrationSelect: "Select items to organize, then preview the changes.",
+    migrationConfirm: "Organize {count} files as previewed?", migrationUndoConfirm: "Restore files from this operation to their original locations?", migrationResume: "Resume organization",
+    migrationReady: "Ready", migrationKeep: "Both identical files kept", migrationConflict: "Same name, different contents", migrationEmpty: "No organization history yet.", migrationManualReason: "Chosen manually",
+    migrationError: "Organization could not finish. Check the folder connection and free space, then retry from history.", migrationChanged: "Files or folders have changed. Generate a new preview.",
+    migrationSpace: "The destination disk has insufficient space. Choose another destination or free up space, then retry.",
+    migrationTruncated: "Showing the first 200 files. Download the preview for the full list.",
+    migrationProtected: "These files are managed by a download component. Keep their location or choose to copy them.", migrationInvalid: "Choose source files, a destination inside the local library, and the matching title.",
+    migrationTargetProtected: "A download component is using the destination. Choose another folder or wait for the related task to finish.",
+    migrationManaged:"The related qBittorrent jobs will be paused, relinked after organization, and returned to their previous state.",migrationProviderFailed:"Reconnect the download component, then resume or undo from organization history. Existing files are kept.",migrationBusy:"Folder organization is in progress. Finish or undo it before changing the related connections.",
+    migrationProviderChecking:"The download component is verifying the organized files…",migrationProviderSyncing:"Synchronizing the download component…",migrationProviderPending:"The download task is not ready. Wait for verification or resolve its reported issue, then retry from organization history.",
+    migrationProviderWarning:"File locations were restored. Verification did not pass, so the related job remains paused. Check its files.",
+    batchEpisodes: "Adjust episode numbers",
+    batchFirst: "Original start",
+    batchTarget: "New start",
+    batchBefore: "Before",
+    batchAfter: "After",
+    batchUndo: "Undo this correction",
+    batchApply: "Save episode changes",
+    batchHistory: "Episode correction history",
+    batchSummary: "Update {count} files; keep {skipped} unnumbered files unchanged.",
+    batchChooseWork: "Choose the matching title, then preview the episode changes.",
+    batchExpired: "This preview has expired. Preview again before saving.",
+    batchNoNumber: "No episode numbers are known in this folder. Enter them individually first.",
+    batchMixed: "This folder contains multiple titles. Select their files separately.",
+    batchPreviewLimit: "Showing the first 100 items. Download the preview for the full list.",
+    editionOrganize: "Create organization list",
+    editionOrganizeHint: "Select editions to organize. Other editions and unselected attachments stay in place; files are kept.",
+    libraryReview: "Review matches and editions",
+    libraryReviewHint: "Review title matches, episode numbers and editions. Files stay in place.",
+    reviewMatching: "Unidentified files",
+    reviewNumbering: "Episode numbers",
+    reviewCompleteness: "Completeness",
+    reviewEditions: "Multiple editions",
+    reviewSearch: "Search titles or folders",
+    reviewOpen: "Review",
+    reviewEmpty: "Nothing to review in this category.",
+    reviewLimit: "More items are available. Load more or search.",
+    taskPlanned: "Scheduled resource checks",
+    taskNext: "Next check: {time}",
+    scheduleSoon: "Waiting to run",
+    scheduleWeekly: "Waiting for the next episode window",
+    scheduleRelease: "Following the release schedule",
+    scheduleGroup: "Waiting for the selected release group",
+    scheduleCollection: "Following the collection check interval",
+    scheduleRetry: "Connection or search unavailable; retry scheduled",
+    editionReview:"Compare collection editions", editionReviewHint:"Compare episode coverage and formats, then review organization suggestions.", editionReviewSearch:"Search collection titles",
+    editionReviewBasis:"Compare indexed main episodes, sources, resolutions and sizes to review organization suggestions.",
+    editionReviewPrimary:"Prefer {edition} for use; other editions can be kept separately.",editionReviewComplementary:"These editions contain complementary episodes. Keep them together.",
+    editionReviewUncertain:"Some files have no identified episode number. Check them before organizing.",editionReviewEpisodes:"Known episodes",editionReviewUnique:"Unique episodes",
+    editionReviewSize:"Size",editionReviewFolders:"Folders",editionReviewPreferred:"Preferred",editionReviewUnknown:"{count} unnumbered files",
+    editionReviewProgress:"Compared {count} titles · {matches} titles with multiple editions",editionReviewEmpty:"No multiple editions found. Verify local resources or try another search.",
+    editionReviewFiles:"Main feature files",editionReviewMovie:"Compare editions by their source, format and folders.",editionReviewDuplicates:"Some episodes have more than one file. Check their editions before organizing.",editionReviewDuplicateFiles:"{count} additional files for the same episodes",
     layoutPreviewCurrent: "Current folder", layoutPreviewProposed: "Proposed folder", layoutPreviewReason: "Reason", layoutPreviewName: "Naming format",
+    layoutPreviewSeries: "Group under the series folder",
     layoutPreviewSupplement: "Companion short", layoutPreviewOwner: "Main title folder needs review", layoutPreviewConflict: "Destination exists; review its contents",
     layoutPreviewDone: "Checked {examined} folders · {count} proposals", layoutPreviewUnavailable: "Connect the local library and try again.",
     torrentSearchBusy: "Other searches are running. Please try again shortly.", torrentRequiresQbt: "Connect qBittorrent in Settings first.",
@@ -1589,10 +1856,10 @@ const i18n = {
     historyRemove: "Recoverable removal",
     historyRestored: "Restored",
     restoreHistory: "Restore",
-    auditLibrary: "Verify all local resources",
+    auditLibrary: "Scan existing collection",
     auditStarted: "Local verification started in background batches.",
     createPlaceholders: "Create subscription folders",
-    createPlaceholdersHint: "Create placeholder folders for subscriptions, reusing existing library folders.",
+    createPlaceholdersHint: "Create empty folders for subscribed titles without downloading or moving files.",
     placeholdersProgress: "Processed {done}/{total} · Created {created} · Existing {existing}",
     placeholdersResult: "Created {created} · Existing {existing} · Skipped {skipped} · Failed {failed}",
     placeholdersConnectionRequired: "Connect a writable local library in Settings, then retry.",
@@ -1709,13 +1976,14 @@ const i18n = {
     aboutComponents: "Ani-RSS、qBittorrent、既存の動画フォルダーを接続し、リリース、タスク、所蔵状況をまとめて確認できます。",
     backgroundTasks: "バックグラウンド処理",
     tasksEmpty: "現在実行中の処理はありません。",
+    taskScheduleUnavailable: "定期確認を利用できません。設定のログを確認してください。",
     taskRunning: "実行中",
     taskComplete: "完了",
     taskFailed: "失敗",
     taskInterrupted: "中断",
     taskPaused: "一時停止",
     taskRetry: "再試行",
-    taskRetryHint: "未完了の処理を再試行できます。完了済みの部分は各処理の規則に従って保持されます。",
+    taskRetryHint: "処理はバックグラウンドで続きます。完了しなかった処理は再試行できます。",
     mediaCorrections: "動画の識別を修正",
     mediaCorrectionsHint: "スキャン済みのファイルを作品に紐付け、話数を修正します。識別記録のみを変更し、動画ファイルは移動・変更しません。",
     mediaCorrectionsShort: "未識別のファイルを紐付け、作品や話数を修正します。",
@@ -1903,7 +2171,6 @@ const i18n = {
     external: "外部ソース（読み取り専用）",
     selectedWorks: "作品を選択",
     clear: "クリア",
-    previewPlan: "ダウンロード計画を確認",
     enableSubscription: "購読を有効化",
     subscriptionPlan: "購読内容の確認",
     mixedPlan: "購読とダウンロード",
@@ -1911,12 +2178,11 @@ const i18n = {
     torrents: "リソース",
     reloadList: "再読み込み",
     collectorWorkSearch: "作品のリリース検索", collectorSearchLimits: "検索件数と制限時間", collectorMaxResults: "保存件数の上限", collectorTimeout: "制限時間（秒）", collectorPool: "Torrent プール", collectorMonitor: "プールを定期スキャン", collectorCollection: "Torrent を自動収集", collectorHistory: "過去のリリースも収集", collectorHint: "作品の検索は単体で利用できます。自動収集は Compose の Torrent Collector が行います。収録と並び順は「一般」「リリースグループ」の設定に従います。", collectorSourcesRequired: "Torrent の検索先を 1 つ以上選んでください。",
-    aniRssSubscriptionResources: "Ani-RSS の購読", torrentResources: "Torrent のダウンロード", exactResourceHint: "選択したグループとバージョンのみで購読します。", resourceVariantChanged: "リリースの選択肢が更新されました。もう一度選んでください。",
+    aniRssSubscriptionResources: "Ani-RSS の購読", torrentResources: "Torrent のダウンロード", resourceVariantChanged: "リリースの選択肢が更新されました。もう一度選んでください。",
     noTorrent: "リソースがまだ見つかりません。再検索をお試しください。",
     excludedSourceClass: "ソース種別不一致",
     excludedSerialProfile: "言語不一致",
     forceSubscribe: "このリソースで購読",
-    forceDownload: "このリソースでダウンロード",
     forcePolicyNotice: "今回の選択では設定対象外のリソースを使用します。設定は変更されません。",
     excludedResourceGroup: "リリースグループ不一致",
     excludedResourceVariant: "この版は未選択です",
@@ -1925,8 +2191,71 @@ const i18n = {
     excludedScope: "作品範囲不一致",
     excludedManifest: "ファイル対応不一致",
     excludedPolicy: "ポリシー不一致",
+    torrentPreparing: "ローカルの候補を確認中…",
+    torrentChecked: "確認済み {count} 件",
+    uploadTorrent: "Torrent をアップロード",
+    torrentUploadChecking: "Torrent を確認中…",
+    torrentUploadInvalid: "読み込めませんでした。有効な .torrent ファイルを選択してください。",
+    torrentUploadMismatch: "この作品の Torrent と確認できませんでした。作品名とシーズンを確認してください。",
+    torrentUploadUnavailable: "Torrent を準備できませんでした。しばらくしてから再試行してください。",
+    torrentUploadRelated: "関連作品の Torrent です",
+    torrentRelatedResults: "関連作品の Torrent",
+    torrentAlreadySubmitted: "この Torrent は追加済みです。",
+    torrentCandidatesReady: "検索が完了し、候補を更新しました。",
+    torrentPreferenceCounts: "設定に一致 {matching} 件 · その他の候補 {other} 件",
+    torrentTargetUnverified: "保存先を確認できませんでした。ライブラリへの接続を確認して、再試行してください。",
+    torrentSeriesLayoutConflict: "このシリーズには別の保存フォルダーがあります。ライブラリのフォルダー整理で作品をまとめてから、ダウンロードしてください。",
+    aniRssRefresh: "Ani-RSS のバックグラウンド検索",
+    taskRetrying: "自動で再試行します",
+    taskRecovered: "復旧済み",
+    taskFailedChecks: "{count} 回連続で確認できませんでした",
+    taskNextCheck: "次回の確認予定 {time}",
+    taskRecoveredAt: "復旧日時 {time}",
+    torrentIndexFailed: "候補の準備を完了できませんでした。しばらくしてから再試行してください。",
+    catalogTemporarilyBusy: "カタログを処理中です。しばらくしてから再試行してください。",
     searchPoolNow: "Torrent を検索", torrentSearchPartial: "一部の検索先を利用できません。後でもう一度お試しください。", torrentSearchFailed: "検索を完了できませんでした。接続を確認して再試行してください。", torrentSearchProgress: "検索済み {done} / {total} 件 · {found} 件の候補",
-    searchAniRss: "Ani-RSS でリソースを検索",
+    searchAniRss: "Ani-RSS で検索",
+    subscribeViaAniRss: "Ani-RSS で購読",
+    collectionViaAniRss: "Ani-RSS で取得",
+    searchingAniRss: "Ani-RSS で検索中…",
+    aniRssRequiresConnection: "先に設定で Ani-RSS を接続してください。",
+    connectResourceService: "接続設定を開く",
+    adminConnectResourceService: "管理者に {service} の接続設定を依頼してください。",
+    serviceAddressHint: "AnimeMachine から接続できるアドレスを入力します。Docker では同じネットワークのコンテナ名か、機器の LAN アドレスを使います。",
+    submitTorrent: "qBittorrent に追加",
+    resourceCandidates: "Torrent の候補",
+    torrentStoppedReady: "qBittorrent に追加しました。",
+    torrentTasks: "ダウンロードタスク",
+    torrentTaskStopped: "開始待ち", torrentTaskPaused: "一時停止中", torrentTaskQueued: "順番待ち",
+    torrentTaskWaiting: "ピアを待機中", torrentTaskDownloading: "ダウンロード中", torrentTaskComplete: "ダウンロード完了",
+    torrentTaskCheckingLibrary: "ライブラリのファイルを確認中", torrentTaskUnfiled: "ダウンロード済み・ライブラリ未登録",
+    torrentTaskUnfiledHelp: "qBittorrent でタスクの保存場所を確認し、設定の qBittorrent 用ライブラリパスと照合してください。",
+    torrentTaskMissing: "タスク削除済み", torrentTaskError: "ダウンロードエラー", torrentTaskUnknown: "状態未確認",
+    torrentStart: "ダウンロード開始", torrentResume: "ダウンロードを再開", torrentStartSelected: "選択したタスクを開始",
+    torrentStarting: "ダウンロードを開始しています…", torrentWakeStart: "今回だけ休止を解除して開始",
+    torrentStartUnverified: "元のダウンロード計画を確認できません。qBittorrent でタスクを確認してください。",
+    torrentStartChanged: "保存先かファイルの選択が変わりました。qBittorrent でタスクを確認してください。",
+    torrentStartNotReady: "タスクを開始できません。qBittorrent で状態を確認してください。",
+    torrentStartMissing: "qBittorrent にこのタスクが見つかりません。",
+    torrentStartBusy: "ライブラリかダウンローダーが処理中です。しばらくしてから再試行してください。",
+    torrentStartUnconfirmed: "開始を確認できませんでした。タスクの状態を更新できます。",
+    torrentUploadSelect: "Torrent が作品と一致しました。内容を確認して追加できます。",
+    planLibrarySleeping: "Torrent タスクはライブラリの再開後に追加できます。Ani-RSS の購読は先に処理できます。",
+    wakeAndSubmit: "今回だけ休止を解除して追加",
+    preloadFailureCount: "{count} 件失敗",
+    wakeAndPreview: "休止を一時解除して確認",
+    checkSubmission: "登録結果を確認",
+    submissionPending: "タスクを処理中です。登録結果を確認できます。",
+    torrentSubmitFailed: "登録を完了できませんでした。ダウンローダーと保存先を確認して再試行してください。",
+    torrentDownloadSettingsChanged: "接続または保存先が変わりました。タスクを作り直してください。",
+    torrentPlanStale: "保存先のファイルが変わりました。リリースを選び直して登録してください。",
+    qbtSubmitUnreachable: "qBittorrent に接続できません。稼働状況と「設定 → 接続」のアドレスを確認してください。",
+    qbtSubmitAuthFailed: "qBittorrent の認証に失敗しました。「設定 → 接続」の認証情報を確認してください。",
+    qbtSubmitListFailed: "qBittorrent のタスク一覧を確認できません。しばらくしてから再試行してください。",
+    qbtSubmitConflict: "同じ Torrent、または同じ保存先を使用するタスクが qBittorrent にあります。既存のタスクを確認してください。",
+    qbtLibraryPathUnavailable: "qBittorrent 用のライブラリパスを開けません。設定に qBittorrent から参照できるパスを入力してください。Docker では qBittorrent コンテナ内のパスを指定します。",
+    qbtLibraryPathMismatch: "qBittorrent と AnimeMachine が参照するライブラリが異なります。パスや Docker のマウントを確認し、両方で同じライブラリを指定してください。",
+    qbtManagedPathHint: "qBittorrent でライブラリパスを開けません。デプロイ設定の ANM_QBT_LIBRARY_DIR を修正して再デプロイしてください。",
     aniRssManaged: "Ani-RSS 購読中",
     aniRssResources: "Ani-RSS リソース利用可",
     aniRssMode: "リソース利用モード",
@@ -1937,7 +2266,7 @@ const i18n = {
     aniRssApiKeyHint: "キーは別途保存され、再起動後も利用できます。デプロイ設定のキーがある場合はそちらを優先します。",
     aniRssCredentialConfigured: "API キーを制限付き資格情報ストレージへ保存しました。",
     aniRssMediaPath: "Ani-RSS メディアパス",
-    aniRssSyncMinutes: "状態同期間隔（分）",
+    aniRssSyncMinutes: "待機時の同期間隔（分）",
     aniRssHint: "このモードはリソース検索と計画だけを制御し、購読と API メディア状態は同期間隔どおり更新します。接続できない場合はリモートリソースを停止し、復旧後に選択したモードへ戻ります。メディアは常に読み取り専用です。",
     searchPoolRunning: "Torrent プールを検索中…",
     searchPoolDone: "検索が完了し、利用可能なソースを更新しました",
@@ -1975,7 +2304,7 @@ const i18n = {
     settingsSectionsLabel: "設定セクション",
     remotePlaybackSource: "Ani-RSS リモート再生",
     playbackSource: "再生元",
-    playbackEdition: "再生バージョン",
+    playbackEdition: "再生バージョン", playbackSegment: "話数の範囲", playbackJump: "話数を指定", playbackJumpGo: "移動", playbackUnnumbered: "番号なしのファイル",
     playbackAutomatic: "自動選択",
     indexingLocalMedia: "ローカル動画を確認しています…",
     offlineUpdate: "オフライン更新をアップロード",
@@ -2026,6 +2355,7 @@ const i18n = {
     potplayerInstall: "再生位置を記録する拡張を導入", potplayerHint: "PotPlayer 専用です。拡張を導入すると再生位置から再開できます。未導入でも通常どおり再生でき、話数のみ記録します。", viewingPosition: "再生位置（時:分:秒）",
     radar: "新作レーダー",
     radarPrevious: "前シーズン", radarCurrent: "今シーズン", radarNext: "次シーズン",
+    radarContinuing: "超長編",radarContinuingTab: "超長編",radarContinuingEmpty: "対象の超長編 TV 作品はありません。",
     viewingUnavailable: "視聴記録を読み込めません", radarUnwatched: "未視聴の新しい話があります", radarTitleColumn: "タイトル", radarProgress: "最新 / 総話数", radarUpdated: "新話の更新日時",
     radarStart: "開始日", radarWatched: "視聴済み話数", radarBdRelease: "BD", radarResourceRelease: "配布", radarSearch: "今シーズンのリリースを検索", radarSearchProgress: "検索済み {done} / {total} · 失敗 {failed}",
     episodeUpdated: "第{episode}話",
@@ -2060,8 +2390,8 @@ const i18n = {
     reshuffle: "再シャッフル",
     perPage: "表示数",
     hideWork: "作品を非表示", hiddenWorks: "非表示の作品", workHidden: "非表示", restoreWork: "再表示", noHiddenWorks: "非表示の作品はありません。",
-    hiddenWorksHint: "非表示は現在のアカウントの一覧とまとめて再生に適用されます。購読とダウンロードは継続します。", findRecords: "履歴を検索", resourcePickHint: "下のリリースを選び、内容を確認して送信してください。", resourceUnmappedHint: "リリースは取得しましたが、作品との一致は未確認です。まだダウンロードを送信できません。",
-    resourceExcludedHint: "設定した条件に一致しません。強制取得が可能なリリースを選び、表示される内容を確認して続行できます。", logInfo: "情報", logWarning: "警告", logError: "エラー", logAll: "すべて", logProblems: "警告とエラー", technicalDetails: "技術情報", historySource: "移動元", historyTarget: "移動先", logTaskStatus: "バックグラウンド処理の状態", logTaskComplete: "バックグラウンド処理が完了", logTaskFailed: "処理を完了できませんでした",
+    hiddenWorksHint: "非表示は現在のアカウントの一覧とまとめて再生に適用されます。購読とダウンロードは継続します。", findRecords: "履歴を検索", resourceUnmappedHint: "リリースは取得しましたが、作品との一致は未確認です。まだダウンロードを送信できません。",
+    logInfo: "情報", logWarning: "警告", logError: "エラー", logAll: "すべて", logProblems: "警告とエラー", technicalDetails: "技術情報", historySource: "移動元", historyTarget: "移動先", logTaskStatus: "バックグラウンド処理の状態", logTaskComplete: "バックグラウンド処理が完了", logTaskFailed: "処理を完了できませんでした",
     previous: "前へ",
     next: "次へ",
     priorityDimensions: "優先判定軸（上から下）",
@@ -2083,7 +2413,7 @@ const i18n = {
     archiveImporting: "ベースを取り込み・検証中…",
     repairMetadata: "作品情報を検査・補完",
     repairMetadataHint: "欠落または明らかに不整合なローカル情報を一括補完します。",
-    auditLibraryHint: "フォルダーを再走査し、既存コンテンツの完全性を再評価します。",
+    auditLibraryHint: "新しいファイルを探し、作品の識別と収録状況を更新します。ファイルは移動しません。",
     archiveReady: "カタログベース",
     torrentAssets: "件の Torrent リソース",
     archiveChecking: "カタログの更新を確認中…", archivePreparing: "新しいカタログを準備中…", archiveMerging: "カタログの変更を反映中…",
@@ -2107,11 +2437,23 @@ const i18n = {
     diagnosticsHint: "現在の動作状況、接続状態、直近の結果を確認できます。",
     systemHealth: "システム状態",
     systemHealthHint: "ネットワーク、画像、再生の詳細は「診断」で確認できます。",
+    radarLongEnable: "超長編を有効にする",
+    radarLongDisable: "超長編を無効にする",
+    libraryMore: "その他の操作",
+    healthInfo: "情報",
+    healthCheckingRoutes: "代替ソースを確認中",
+    scheduleFirst: "第1話のリソースを待機中",
+    scheduleGuard: "放送終了後の追加エピソードを確認",
+    taskPartial: "一部未完了",
+    taskFailedCount: "{count} 件が未完了です。再試行できます",
+    advancedPlayback: "セッションと直接パスの設定",
+    customNetworkSources: "ソースをカスタマイズ",
+    taskPlanHint: "次回の確認時刻順に最大 50 件を表示します。通信の復旧や他の処理の完了に応じて実行します。",
     healthLoading: "実行状態を集約中…",
     healthOverallNormal: "主要なシステム経路は正常です",
     healthOverallWarning: "確認が必要な実行状態があります",
     healthNormal: "正常",
-    healthWarning: "警告",
+    healthWarning: "確認が必要",
     healthNetwork: "ネットワーク",
     healthAniRss: "Ani-RSS",
     healthQbittorrent: "qBittorrent",
@@ -2260,10 +2602,9 @@ const i18n = {
     archiveManifestEndpoints: "Archiveマニフェスト接続先（1行に1件）",
     archiveAssetProxies: "Archiveファイル用プロキシテンプレート（1行に1件、{url}を使用）",
     bangumiApiEndpoints: "Bangumi API接続先（1行に1件）",
-    metadataNetworkHint: "健全性と遅延で自動選択し、失敗した接続先を冷却して切り替えます。システムプロキシに対応し、Archiveは必ず公式SHA-256で検証します。",
+    metadataNetworkHint: "利用可能なソースと通信経路を自動で選びます。通常は変更不要です。ダウンロードしたカタログは自動検証します。",
     metadataEndpointsRequired: "ArchiveマニフェストとBangumi APIの接続先を1件以上残してください。",
-    connectionHint:
-      "標準構成のサービスは自動で接続します。「デプロイ設定」の項目は導入時の設定ファイルで変更し、再起動すると反映されます。",
+    connectionHint: "同時デプロイしたサービスには自動接続します。既存のサービスを使う場合はアドレスと認証情報を入力してください。",
     deploymentManaged: "デプロイ設定",
     endpoint: "接続先",
     qbtApiKey: "API Key",
@@ -2277,7 +2618,8 @@ const i18n = {
     localLibrarySettings: "ローカルライブラリ",
     librarySleepStart: "開始時刻",
     librarySleepEnd: "終了時刻",
-    librarySleepHint: "実行端末のローカル時刻を使用し、日付をまたぐ設定も可能です。休止中はローカル庫の接続確認・スキャン・再生・書き込みを止め、保存済みの状態を表示します。Ani-RSS と別のパスの外部ライブラリは引き続き動作します。",
+    librarySleepHint: "実行端末のローカル時刻を使用し、日付をまたぐ設定も可能です。休止中は接続確認・スキャン・新たな再生・書き込みを止め、再生中の話は続けられます。Ani-RSS と別のパスの外部ライブラリは引き続き動作します。",
+    librarySleepPending: "再生中の話が終了してから休止します",
     librarySleeping: "ローカルライブラリは休止中です。終了時刻になるとアクセスを再開します。",
     qbtLibraryPath: "qBittorrent の保存先",
     testConnection: "接続テスト",
@@ -2295,7 +2637,7 @@ const i18n = {
         "名前・パス・サイズ・更新時刻だけを読み取り、外部ライブラリへは書き込みません。ani-rss は一般的な互換元の一つです。",
     playbackConnection: "外部プレーヤー",
     preferDirectPaths: "プレーヤーから到達できるSMB / NFSパスを優先",
-    playbackPublicUrl: "外部端末から到達できるAnimeMachine URL（任意）",
+    playbackPublicUrl: "プレーヤーからアクセスする AnimeMachine のアドレス（通常は空欄）",
     playlistTtl: "再生セッションのアイドル期限（秒）",
     playlistMaximum: "再生セッションの最長有効時間（秒）",
     directPathMappings: "直接パスの対応（1行ごと：コンテナパス => プレーヤーパス）",
@@ -2317,8 +2659,66 @@ const i18n = {
     noHistory: "ユーザーコンテンツの変更履歴はありません。",
     historyMove: "移動",
     historyCreate: "フォルダー作成", historyOther: "フォルダー操作",
-    layoutPreview: "フォルダー変更のプレビュー", layoutPreviewHint: "名前、日本語版タイトル、付属短編の対応を確認します。", layoutPreviewExport: "プレビューを保存",
+    layoutPreview: "ファイルとフォルダーを整理", layoutPreviewHint: "移動・統合・振り分けの内容をプレビューし、確認後に実行します。", layoutPreviewExport: "プレビューを保存",
+    migrationManual: "フォルダー・ファイルを選択", migrationRecent: "整理履歴", migrationSource: "元のフォルダー・ファイル", migrationTarget: "移動先フォルダー",
+    migrationBrowse: "参照", migrationParent: "上の階層へ", migrationChooseFolder: "このフォルダーを選択", migrationNewName: "新しいフォルダー名（任意）",
+    migrationNewNameHint: "空欄なら選択したフォルダーを使います。ファイル名は保持します。", migrationAdd: "整理一覧に追加",
+    migrationCopy: "元ファイルを残してコピー", migrationPrepare: "選択した変更を確認", migrationExecute: "変更を適用", migrationRollback: "整理を元に戻す", migrationBack: "一覧に戻る",
+    migrationSummary: "{count} ファイル · 同内容 {kept} 件を保持 · 競合 {conflicts} 件", migrationProgress: "整理中 {done} / {total}",
+    migrationComplete: "整理が完了しました。再生リストを開き直してください。", migrationReverted: "整理を元に戻しました。", migrationSelect: "整理する項目を選び、変更を確認してください。",
+    migrationConfirm: "プレビューどおりに {count} ファイルを整理しますか？", migrationUndoConfirm: "今回整理したファイルを元の場所に戻しますか？", migrationResume: "整理を再開",
+    migrationReady: "整理待ち", migrationKeep: "同内容の両ファイルを保持", migrationConflict: "同名で内容が異なります", migrationEmpty: "整理履歴はありません。", migrationManualReason: "手動で指定",
+    migrationError: "整理を完了できませんでした。接続と空き容量を確認し、履歴から再試行してください。", migrationChanged: "ファイルかフォルダーが変更されています。プレビューを作り直してください。",
+    migrationSpace: "移動先の空き容量が不足しています。別の保存先を選ぶか、容量を確保して再試行してください。",
+    migrationTruncated: "先頭 200 ファイルを表示しています。全件はプレビューを保存して確認できます。",
+    migrationProtected: "ダウンロード側が管理しているファイルです。現在の場所を保つか、コピーを選んでください。", migrationInvalid: "ライブラリ内の元ファイル、移動先、対応する作品を選んでください。",
+    migrationTargetProtected: "移動先はダウンロード側が使用中です。別の保存先を選ぶか、対象の処理が完了するまでお待ちください。",
+    migrationManaged:"対象の qBittorrent タスクを一時停止し、整理後に保存先を更新して元の状態に戻します。",migrationProviderFailed:"ダウンロード側への接続を復旧し、整理履歴から再開するか元に戻してください。既存のファイルは保持されています。",migrationBusy:"フォルダーを整理中です。完了するか元に戻してから、関連する接続を変更してください。",
+    migrationProviderChecking:"ダウンロード側で整理後のファイルを検証しています…",migrationProviderSyncing:"ダウンロード側と同期しています…",migrationProviderPending:"ダウンロードタスクの準備ができていません。検証の完了を待つか、表示された問題を解決してから整理履歴より再試行してください。",
+    migrationProviderWarning:"ファイルの保存先を元に戻しました。検証を通過していないため、対象タスクは一時停止のままです。ファイルを確認してください。",
+    batchEpisodes: "話数をまとめて修正",
+    batchFirst: "元の開始話数",
+    batchTarget: "修正後の開始話数",
+    batchBefore: "変更前",
+    batchAfter: "変更後",
+    batchUndo: "今回の修正を元に戻す",
+    batchApply: "話数の修正を保存",
+    batchHistory: "話数の修正履歴",
+    batchSummary: "{count} ファイルを修正し、話数不明の {skipped} ファイルは保持します。",
+    batchChooseWork: "対応作品を選んでから、話数の変更を確認してください。",
+    batchExpired: "プレビューの有効期限が切れました。再度確認して保存してください。",
+    batchNoNumber: "このフォルダーには識別済みの話数がありません。先に個別に入力してください。",
+    batchMixed: "複数の作品が含まれています。ファイルを分けて修正してください。",
+    batchPreviewLimit: "先頭の 100 件を表示しています。全件はプレビューを保存して確認できます。",
+    editionOrganize: "整理一覧を作成",
+    editionOrganizeHint: "整理する版を選択します。他の版や未選択の添付ファイルは元の場所に保持します。",
+    libraryReview: "識別と版を確認",
+    libraryReviewHint: "作品の識別、話数、版をまとめて確認します。自動でファイルを移動することはありません。",
+    reviewMatching: "未識別のファイル",
+    reviewNumbering: "話数の確認",
+    reviewCompleteness: "収録内容の確認",
+    reviewEditions: "複数の版",
+    reviewSearch: "作品・フォルダーを検索",
+    reviewOpen: "確認する",
+    reviewEmpty: "この分類に確認が必要な項目はありません。",
+    reviewLimit: "続きの項目を読み込むか、検索して絞り込めます。",
+    taskPlanned: "リソースの確認予定",
+    taskNext: "次回確認：{time}",
+    scheduleSoon: "実行待ち",
+    scheduleWeekly: "次の話の更新時間帯を待機",
+    scheduleRelease: "発売日と確認周期に合わせて待機",
+    scheduleGroup: "選択したグループの更新を待機",
+    scheduleCollection: "コレクションの確認周期に合わせて待機",
+    scheduleRetry: "接続または検索が一時的に利用できないため再試行を待機",
+    editionReview:"保存済みの版を比較",editionReviewHint:"版ごとの収録話数や形式を比べ、整理案を確認します。",editionReviewSearch:"保存済みの作品を検索",
+    editionReviewBasis:"スキャン済み本編の話数、ソース、解像度、容量を比較して整理案を示します。",
+    editionReviewPrimary:"{edition} を優先して利用し、ほかの版は別途保持できます。",editionReviewComplementary:"互いに補完する話数があるため、両方の版を保持することをお勧めします。",
+    editionReviewUncertain:"話数を識別できていないファイルがあります。整理する前に確認してください。",editionReviewEpisodes:"識別済み話数",editionReviewUnique:"固有の話数",
+    editionReviewSize:"容量",editionReviewFolders:"保存先",editionReviewPreferred:"優先候補",editionReviewUnknown:"番号なし {count} ファイル",
+    editionReviewProgress:"{count} 作品を比較 · 複数の版がある作品 {matches} 件",editionReviewEmpty:"複数の版は見つかりませんでした。ローカルファイルを検証するか、検索条件を変えてください。",
+    editionReviewFiles:"本編ファイル",editionReviewMovie:"ソース、形式、保存先で各版を確認してください。",editionReviewDuplicates:"同じ話数のファイルが複数あります。整理前に版を確認してください。",editionReviewDuplicateFiles:"同じ話数の追加ファイル：{count} 件",
     layoutPreviewCurrent: "現在のフォルダー", layoutPreviewProposed: "変更案", layoutPreviewReason: "理由", layoutPreviewName: "命名形式",
+    layoutPreviewSeries: "シリーズフォルダーにまとめる",
     layoutPreviewSupplement: "付属短編", layoutPreviewOwner: "本編のフォルダーを要確認", layoutPreviewConflict: "移動先が存在します。内容を確認してください",
     layoutPreviewDone: "{examined} フォルダーを確認 · {count} 件の変更案", layoutPreviewUnavailable: "ローカルライブラリを接続して再試行してください。",
     torrentSearchBusy: "別の検索を実行中です。しばらくしてから再試行してください。", torrentRequiresQbt: "先に設定で qBittorrent を接続してください。",
@@ -2326,10 +2726,10 @@ const i18n = {
     historyRemove: "復元可能な削除",
     historyRestored: "復元済み",
     restoreHistory: "復元",
-    auditLibrary: "ローカルリソースをすべて確認",
+    auditLibrary: "既存のコレクションをスキャン",
     auditStarted: "ローカル確認をバックグラウンドで分割開始しました。",
     createPlaceholders: "購読作品のフォルダーを作成",
-    createPlaceholdersHint: "購読作品の空フォルダーを作成します。既存のライブラリフォルダーはそのまま使います。",
+    createPlaceholdersHint: "購読中の作品に空フォルダーを作成します。ダウンロードやファイル移動は行いません。",
     placeholdersProgress: "処理 {done}/{total} · 作成 {created} · 既存 {existing}",
     placeholdersResult: "作成 {created} · 既存 {existing} · スキップ {skipped} · 失敗 {failed}",
     placeholdersConnectionRequired: "設定で書き込み可能なローカルライブラリを接続してから、再度お試しください。",
@@ -2524,6 +2924,12 @@ const li = () => (language === "zh-Hans" ? 0 : language === "en" ? 1 : 2),
         })[c],
     ),
   fmt = (v) => new Intl.NumberFormat(language).format(Number(v || 0));
+function storageSize(bytes) {
+  const value = Math.max(0, Number(bytes) || 0);
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  const power = Math.min(Math.floor(Math.log2(Math.max(1, value)) / 10), units.length - 1);
+  return `${(value / (1024 ** power)).toLocaleString(language, { maximumFractionDigits: 1 })} ${units[power]}`;
+}
 const humanCode = (code) =>
   i18n[language]?.[code] ?? i18n.en?.[code] ?? t("stateOther");
 const sourceClassText = (value) => ({
@@ -2578,9 +2984,51 @@ function localizedError(message, status = 0) {
   if (/^backup_/.test(String(message))) return t("backupInvalid");
   if (/^media_(?:inventory_changed|correction_conflict|file_changed)$/.test(String(message))) return t("mediaCorrectionStale");
   if (/^media_/.test(String(message))) return ["请重新选择已扫描的文件和对应作品，并核对集数。", "Select the scanned files and matching title again, then check the episode numbers.", "スキャン済みファイルと対応する作品を選び直し、話数を確認してください。"][li()];
+  if (message === "catalog_temporarily_busy") return t("catalogTemporarilyBusy");
   if (message === "catalog_storage_unavailable") return ["作品资料暂时无法读取，请检查运行设备的磁盘空间后重试。", "The catalog could not be read. Check the server's free disk space, then try again.", "作品情報を読み取れません。稼働端末のディスク空き容量を確認してから再試行してください。"][li()];
   if (message === "catalog_metadata_preparing") return t("catalogLocalPreparing");
   if (String(message || "").includes("local_library_sleeping")) return t("librarySleeping");
+  if (message === "torrent_selection_unavailable") return t("torrentUnavailable");
+  if (message === "torrent_target_unverified") return t("torrentTargetUnverified");
+  if (message === "torrent_series_layout_conflict") return t("torrentSeriesLayoutConflict");
+  if (message === "torrent_upload_invalid") return t("torrentUploadInvalid");
+  if (message === "torrent_upload_work_mismatch") return t("torrentUploadMismatch");
+  if (message === "torrent_upload_unavailable") return t("torrentUploadUnavailable");
+  if (message === "download_settings_changed") return t("torrentDownloadSettingsChanged");
+  if (message === "download_plan_stale") return t("torrentPlanStale");
+  if (message === "torrent_submit_failed") return t("torrentSubmitFailed");
+  const taskError = {
+    torrent_start_unverified: "torrentStartUnverified", torrent_start_changed: "torrentStartChanged",
+    torrent_start_not_ready: "torrentStartNotReady", torrent_start_missing: "torrentStartMissing",
+    torrent_start_busy: "torrentStartBusy", torrent_start_unconfirmed: "torrentStartUnconfirmed",
+    torrent_start_selection_invalid: "torrentUnavailable", submission_disabled: "submissionDisabled",
+    content_excluded: "torrentUnavailable",
+  }[message];
+  if (taskError) return t(taskError);
+  if (/^qbittorrent_(?:unreachable|timeout)$/.test(String(message))) return t("qbtSubmitUnreachable");
+  if (message === "qbittorrent_auth_failed") return t("qbtSubmitAuthFailed");
+  if (message === "qbittorrent_task_conflict") return t("qbtSubmitConflict");
+  if (message === "qbittorrent_library_path_unavailable" || message === "qbittorrent_library_path_mismatch") {
+    const mismatch = message === "qbittorrent_library_path_mismatch";
+    if (!mismatch && Object.hasOwn(capabilities.configurationOverrides || {}, "deployment.qbtLibraryRoot")) return t("qbtManagedPathHint");
+    return t(mismatch ? "qbtLibraryPathMismatch" : "qbtLibraryPathUnavailable");
+  }
+  if (/^qbittorrent_(?:request_failed|response_unreadable|invalid_task_list)$/.test(String(message))) return t("qbtSubmitListFailed");
+  if (message === "migration_busy") return t("migrationBusy");
+  if (message === "migration_already_organized") return ["所选版本已在作品目录内，无需移动。", "The selected editions are already in the title folder.", "選択した版はすでに作品フォルダー内にあります。"][li()];
+  if (message === "media_batch_expired") return t("batchExpired");
+  if (message === "media_batch_no_numbered_files") return t("batchNoNumber");
+  if (message === "media_batch_mixed_works") return t("batchMixed");
+  if (/^migration_(?:torrent_not_ready|downloader_verification_pending)$/.test(String(message))) return t("migrationProviderPending");
+  if (/^migration_(?:provider_changed|torrent_[a-z_]+|subscription_[a-z_]+|downloader_unavailable|downloader_[a-z_]+failed|downloader_move_pending)$/.test(String(message))) return t("migrationProviderFailed");
+  if (/^migration_(?:files_changed|partial_changed|plan_changed|library_changed|index_changed)$/.test(String(message))) return t("migrationChanged");
+  if (/^migration_(?:mixed_works|directory_identity_changed|collection_requires_partition)$/.test(String(message))) return t("layoutPreviewOwner");
+  if (message === "migration_unverified_work_files") return ["这个目录里有归属未确认的正片。请先核对媒体，或单独选择已确认的文件。", "Some videos in this folder have no verified title. Review their matches or select the confirmed files individually.", "作品を確認できていない動画が含まれています。対応する作品を確認するか、確認済みのファイルを個別に選んでください。"][li()];
+  if (message === 'migration_insufficient_space') return t('migrationSpace');
+  if (/^migration_(?:downloader_uses_path|read_only_source)$/.test(String(message))) return t("migrationProtected");
+  if (message === 'migration_downloader_uses_target') return t('migrationTargetProtected');
+  if (/^migration_(?:invalid_|unknown_work|selection_required|path_outside|overlapping_|duplicate_target|directory_required|linked_path|application_data)/.test(String(message))) return t("migrationInvalid");
+  if (/^migration_/.test(String(message))) return t("migrationError");
   const value = String(message || "");
   const capacity = value.match(/insufficient free space: submission would leave ([\d.]+) TiB; minimum reserve is ([\d.]+) TiB/);
   if (capacity) return t("errorReservedSpace").replace("{available}", capacity[1]).replace("{reserve}", capacity[2]);
@@ -2589,6 +3037,7 @@ function localizedError(message, status = 0) {
     [/collector_search_sources_required/, "collectorSourcesRequired"],
     [/resource_variant_changed/, "resourceVariantChanged"],
     [/torrent_search_busy/, "torrentSearchBusy"],
+    [/Ani-RSS API key is not configured/, "aniRssRequiresConnection"],
     [/qbittorrent_not_configured/, "torrentRequiresQbt"],
     [/local_library_unavailable/, "layoutPreviewUnavailable"],
     [/^invalid_credentials$/, "errorCredentials"],
@@ -2652,6 +3101,7 @@ const api = async (url, opt = {}) => {
       if (r.status === 401 && url !== "/api/auth/login") showLogin();
       const responseError = new Error(localizedError(b.error, r.status));
       responseError.status = r.status;
+      responseError.code = b.error;
       throw responseError;
     }
     if (!["GET", "HEAD", "OPTIONS"].includes(method) && !/^\/api\/(playback|viewing|diagnostics)(\/|$)/.test(url))
@@ -2757,6 +3207,15 @@ function applyLanguage() {
   updateViewToggle();
   renderMediaChecks();
   if ($("settingsDialog").open) { renderPolicy(); applyDeploymentSettings(); renderConnectionPaths(); }
+  if ($("layoutPreviewDialog").open && !migrationBusy) {
+    if (migrationPlan) renderMigrationPlan(migrationPlan);
+    else if (!$('layoutPreviewResults').dataset.history) { renderMigrationRows(); $("layoutPreviewStatus").textContent=t("migrationSelect"); }
+    renderMigrationWorkChoices();
+  }
+  if ($("editionReviewDialog").open) renderEditionReview();
+  if ($("mediaCorrectionsDialog").open && batchPlan) renderBatchPlan();
+  if ($("libraryReviewDialog").open) loadLibraryReview();
+  if ($("tasksDialog").open) renderPlannedTasks();
   render();
   updateSelection();
   updateSortControls();
@@ -3128,7 +3587,8 @@ function bind() {
     (e) =>
       (e.onchange = () => {
         const id = +e.dataset.select;
-        e.checked ? selected.add(id) : selected.delete(id);
+        if (e.checked) selected.add(id);
+        else clearPlanSelection(id);
         updateSelection();
       }),
   );
@@ -3179,7 +3639,10 @@ function render() {
   if (!$("total")) return;
   if (topModalDialog()) { catalogRenderPending = true; return; }
   catalogRenderPending = false;
-  items.filter((x) => !selectable(x)).forEach((x) => selected.delete(x.id));
+  items.filter((x) => !selectable(x) && !torrentSelections.has(x.id) && !resourceSelections.has(x.id))
+    .forEach((x) => {
+      if (selected.has(x.id) && !resourceWorkBusy(x.id)) clearPlanSelection(x.id);
+    });
   updateSelection();
   $("total").textContent = fmt(total);
   const n = pageSize === "all" ? total : +pageSize;
@@ -3552,6 +4015,7 @@ const suffix = (c) =>
     if (reason === "resolution_disabled") return t("excludedResolution");
     if (reason === "subtitle_disabled") return t("excludedSubtitle");
     if (reason === "scope_excluded") return t("excludedScope");
+    if (reason === "torrent_unavailable") return t("torrentUnavailable");
     if (reason === "manifest_or_partition_unavailable") return t("excludedManifest");
     return t("excludedPolicy");
   },
@@ -3603,7 +4067,8 @@ const suffix = (c) =>
         files = provider === "torrent" ? members.reduce((sum, row) => sum + Number(row.fileCount || 0), 0) : Number(y.itemCount || 0),
         details = [y.releaseVariant?.platform, subtitle, source, resourceResolutionText(y.resolution, y.scan), y.releaseVariant?.codec, y.releaseVariant?.container, resourceSubtitleModeText(y.releaseVariant?.subtitleMode), files ? `${fmt(files)} ${t("files")}` : ""].filter(Boolean).join(" · "),
         title = y.variantTitle || y.name || y.title || y.storageDirectory || value,
-        option = { value, title, details, eligible: !!y.eligible, canOverride: !!y.canOverride, reason: eligibilityReasonText(y), selected: value === `${provider}:${selectedValue}` };
+        option = { value, title, details, eligible: !!y.eligible, canOverride: !!y.canOverride,
+          reason: eligibilityReasonText(y), kind: y.kind || "", selected: value === `${provider}:${selectedValue}` };
       if (!buckets.has(key)) buckets.set(key, { provider, name: knownGroup ? group : t("other"), variants: [] });
       buckets.get(key).variants.push(option);
     };
@@ -3623,7 +4088,7 @@ const suffix = (c) =>
       choice = group.variants.length > 1
         ? `<select class="resource-variant" aria-label="${esc(`${group.name} · ${provider}`)}" title="${esc(y.title)}">${options}</select>`
         : `<span class="resource-title" title="${esc(y.title)}">${esc(y.title)}</span>`;
-    return `<div class="torrent ${y.eligible ? "" : y.canOverride ? "policy-excluded" : "disabled"}" data-resource-choice="${index}"><input id="${radioId}" type="radio" name="resource-${id}" value="${esc(y.value)}" data-policy-override="${!y.eligible && y.canOverride}" ${y.eligible || y.canOverride ? "" : "disabled"} ${y.selected && (y.eligible || policyOverrides.get(id) === y.value) ? "checked" : ""} aria-label="${esc(`${group.name} · ${provider}`)}"><div class="torrent-lines"><label for="${radioId}"><b>${esc(group.name)} <small>${provider}</small></b></label>${choice}<small class="torrent-subline"><span>${esc(y.details)}</span><span class="torrent-exclusion">${esc(y.reason)}</span></small></div></div>`;
+    return `<div class="torrent ${y.eligible ? "" : y.canOverride ? "policy-excluded" : "disabled"}" data-resource-choice="${index}"><input id="${radioId}" type="radio" name="resource-${id}" value="${esc(y.value)}" data-kind="${esc(y.kind)}" data-policy-override="${!y.eligible && y.canOverride}" ${y.eligible || y.canOverride ? "" : "disabled"} ${y.selected && (y.eligible || (y.canOverride && policyOverrides.get(id) === y.value)) ? "checked" : ""} aria-label="${esc(`${group.name} · ${provider}`)}"><div class="torrent-lines"><label for="${radioId}"><b>${esc(group.name)} <small>${provider}</small></b></label>${choice}<small class="torrent-subline"><span>${esc(y.details)}</span><span class="torrent-exclusion">${esc(y.reason)}</span></small></div></div>`;
   };
 
 function graphTitle(node) {
@@ -5462,14 +5927,13 @@ function renderRelationGraph(graph) {
               .forEach((candidate) => {
                 affected.add(candidate.id);
                 torrentSelections.set(candidate.id, node.preferred_info_hash);
+                resourceSelections.delete(candidate.id);
+                policyOverrides.delete(candidate.id);
               });
           }
           affected.forEach((animeId) => {
             if (input.checked) selected.add(animeId);
-            else {
-              selected.delete(animeId);
-              torrentSelections.delete(animeId);
-            }
+            else clearPlanSelection(animeId);
           });
           updateSelection();
           renderRelationGraph(graph);
@@ -5556,8 +6020,9 @@ function playbackHtml(state) {
   const versions = (state.editions || []).length > 1 ? `<label class="playback-source-picker"><span>${t("playbackEdition")}</span><select id="playbackEdition"><option value="">${t("playbackAutomatic")}</option>${state.editions.map(item => `<option value="${esc(item.id)}" ${item.id === state.selectedEdition ? "selected" : ""}>${esc(item.label)} · ${item.count}</option>`).join("")}</select></label>` : "";
   if (!state?.available)
     return `<section class="playback-panel unavailable">${versions}${state?.viewing ? viewingButton(state.viewing.animeId, state.viewing) : ""}<p class="muted">${esc(state?.error || t(state?.librarySleeping ? "librarySleeping" : state?.indexing ? 'indexingLocalMedia' : "noPlayableMedia"))}</p></section>`;
-  const episodeOptions = (state.items || []).map((item) => `<option value="${Number(item.index)}">${esc(item.title)}</option>`).join("");
-  return `<section class="playback-panel">${versions}<div class="playback-scope"><select id="playbackEpisode" aria-label="${t("playbackStartFile")}">${episodeOptions}</select>${state.viewing ? viewingButton(state.viewing.animeId, state.viewing) : ""}</div><div class="playback-actions">${playerActionsHtml("data-player")}</div></section>`;
+  const episodeOptions = (state.items || []).map((item) => `<option value="${Number(item.index)}" ${item.index === state.selectedIndex ? "selected" : ""}>${esc(item.title)}</option>`).join("");
+  const segments=state.longForm ? `<div class="playback-segments"><select id="playbackSegment" aria-label="${esc(t("playbackSegment"))}">${(state.segments || []).map((row) => `<option value="${esc(row.key)}" ${row.key === state.selectedSegment ? "selected" : ""}>${row.first == null ? esc(t("playbackUnnumbered")) : `${row.first}–${row.last}`} (${row.count})</option>`).join("")}</select><input id="playbackJump" type="number" min="0" max="100000" step="1" placeholder="${esc(t("playbackJump"))}" aria-label="${esc(t("playbackJump"))}"><button id="playbackJumpGo" type="button">${esc(t("playbackJumpGo"))}</button></div>` : "";
+  return `<section class="playback-panel">${versions}${segments}<div class="playback-scope"><select id="playbackEpisode" aria-label="${t("playbackStartFile")}">${episodeOptions}</select>${state.viewing ? viewingButton(state.viewing.animeId, state.viewing) : ""}</div><div class="playback-actions">${playerActionsHtml("data-player")}</div></section>`;
 }
 
 const viewingRecords = new Map();
@@ -5701,7 +6166,7 @@ function updateCatchupControls(showCount = true) {
     : t("catchupRangeInvalid");
 }
 function renderCatchupGroups() {
-  $("catchupList").innerHTML = `<ul class="catchup-list">${catchupGroups.map((group) => `<li draggable="true" data-catchup-id="${group.bgmId}"><button class="catchup-drag text-button" type="button" aria-label="${esc(group.title)} · ${esc(t("catchupDrag"))}" title="${esc(t("catchupDrag"))}"><svg viewBox="0 0 16 24" aria-hidden="true"><path d="M5 5h.01M11 5h.01M5 12h.01M11 12h.01M5 19h.01M11 19h.01" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg></button><label class="catchup-choice"><input type="checkbox" value="${group.bgmId}"${catchupSelected.has(group.bgmId) ? " checked" : ""}><span class="catchup-title" title="${esc(group.title)}">${esc(group.title)}</span></label><span class="catchup-range"><label>${esc(t("catchupRangeFromShort"))}<input type="number" aria-label="${esc(t("catchupRangeFrom"))}" data-range="from" min="${group.availableEpisodes[0]}" max="${group.availableEpisodes.at(-1)}" step="any" value="${group.rangeFrom ?? ""}"></label><span>–</span><label>${esc(t("catchupRangeToShort"))}<input type="number" aria-label="${esc(t("catchupRangeTo"))}" data-range="to" min="${group.availableEpisodes[0]}" max="${group.availableEpisodes.at(-1)}" step="any" value="${group.rangeTo ?? ""}"></label></span>${viewingButton(group.animeId, { episode: group.episode, bgmId: group.bgmId, positionMs: group.positionMs })}</li>`).join("")}</ul><p class="muted catchup-resume-hint">${esc(t("catchupHint"))}</p>`;
+  $("catchupList").innerHTML = `<ul class="catchup-list">${catchupGroups.map((group) => `<li draggable="true" data-catchup-id="${group.bgmId}"><button class="catchup-drag text-button" type="button" aria-label="${esc(group.title)} · ${esc(t("catchupDrag"))}" title="${esc(t("catchupDrag"))}"><svg viewBox="0 0 16 24" aria-hidden="true"><path d="M5 5h.01M11 5h.01M5 12h.01M11 12h.01M5 19h.01M11 19h.01" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg></button><label class="catchup-choice"><input type="checkbox" value="${group.bgmId}"${catchupSelected.has(group.bgmId) ? " checked" : ""}><span class="catchup-title" title="${esc(group.title)}">${group.continuing ? `<small class="tag">${esc(t("radarContinuingTab"))}</small> ` : ""}${esc(group.title)}</span></label><span class="catchup-range"><label>${esc(t("catchupRangeFromShort"))}<input type="number" aria-label="${esc(t("catchupRangeFrom"))}" data-range="from" min="${group.availableEpisodes[0]}" max="${group.availableEpisodes.at(-1)}" step="any" value="${group.rangeFrom ?? ""}"></label><span>–</span><label>${esc(t("catchupRangeToShort"))}<input type="number" aria-label="${esc(t("catchupRangeTo"))}" data-range="to" min="${group.availableEpisodes[0]}" max="${group.availableEpisodes.at(-1)}" step="any" value="${group.rangeTo ?? ""}"></label></span>${viewingButton(group.animeId, { episode: group.episode, bgmId: group.bgmId, positionMs: group.positionMs })}</li>`).join("")}</ul><p class="muted catchup-resume-hint">${esc(t("catchupHint"))}</p>`;
   updateCatchupControls();
 }
 $("catchupList").addEventListener("input", (event) => {
@@ -5824,8 +6289,9 @@ document.addEventListener("click", async (event) => {
   }
 });
 async function openCatchup() {
-  const season = radarSeasons()[radarSeason];
-  catchupRequest = { from: season.from, to: season.to, language, sort: radarSort, direction: radarDirection };
+  const season = radarViews()[radarSeason];
+  catchupRequest = { from: season.from, to: season.to, language, sort: radarSort, direction: radarDirection,
+    continuingOnly:season.continuing===true, includeContinuing:radarLongEnabled };
   const request = catchupRequest;
   catchupGroups = []; catchupSelected.clear(); catchupBusy = false;
   $("catchupSelectionHint").hidden = true;
@@ -6134,7 +6600,8 @@ document.addEventListener("click", async (event) => {
     await api(`/api/hidden-works/${bgmId}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hidden }) });
     const menu = button.closest(".subscription-menu");
     if (menu) menu.open = false;
-    selected.delete(id); torrentSelections.delete(id); resourceSelections.delete(id); policyOverrides.delete(id);
+    clearPlanSelection(id);
+    updateSelection();
     invalidateCatalogPages();
     if ($("hiddenWorksDialog").open) await loadHiddenWorks();
     if (detailDialog.open && Number(detailDialog.dataset.animeId) === id) await showDetail(id);
@@ -6184,7 +6651,231 @@ function aniSubscriptionManagementHtml(subscription, animeId) {
 
 let detailGeneration = 0;
 detailDialog.addEventListener("close", () => { if (!detailDialog.open) detailGeneration++; });
-async function showDetail(id) {
+function detailResourcesHtml(work) {
+  const torrentConfigured = capabilities.qbtCredentialConfigured,
+    aniConfigured = capabilities.aniRssCredentialConfigured,
+    submitEnabled = capabilities.submissionEnabled;
+  const setup = (service, hint) => `<div class="resource-feedback"><p class="resource-status muted">${authSession?.role === "admin" ? t(hint) : esc(interpolate(t("adminConnectResourceService"), { service }))}</p>${authSession?.role === "admin" ? `<button type="button" class="tool dark-tool" data-resource-connection="${service === "Ani-RSS" ? "aniRssEndpoint" : "qbtEndpoint"}" data-icon="link">${t("connectResourceService")}</button>` : ""}</div>`;
+  return `<section id="detailResources" class="detail-resources">
+    <div class="detail-section-heading"><h3>${t("torrents")}</h3>${followButton(work, "all")}</div>
+    ${submitEnabled ? "" : `<p class="resource-status muted">${t("submissionDisabled")}</p>`}
+    <div id="detailResourceChoices">
+      <section class="resource-provider ani-rss-resources">
+        <div class="resource-provider-heading"><h4>${t("aniRssSubscriptionResources")}</h4>
+          <div class="resource-search-actions">
+            <button type="button" id="searchAniRss" data-icon="search" class="tool dark-tool" aria-describedby="aniResourceSearchStatus" ${aniConfigured ? "" : "hidden"}>${t("searchAniRss")}</button>
+            <button type="button" id="subscribeWorkAniRss" data-icon="subscribe" class="primary" aria-describedby="aniResourceActionStatus" ${aniConfigured ? "" : "hidden"} disabled>${t("subscribeViaAniRss")}</button>
+          </div>
+        </div>
+        <p class="resource-status muted" id="aniResourceActionStatus" role="status"></p>
+        <p class="resource-status muted" id="aniResourceSearchStatus" role="status"></p>
+        ${aniConfigured ? "" : setup("Ani-RSS", "aniRssRequiresConnection")}
+        <div id="detailAniResourceList" class="torrent-list"></div>
+      </section>
+      <section class="resource-provider">
+        <div class="resource-provider-heading"><h4>${t("torrentResources")}</h4>
+          <div class="resource-search-actions">
+            <button type="button" id="searchWorkTorrents" data-icon="search" class="tool dark-tool" aria-describedby="searchWorkState" ${torrentConfigured ? "" : "hidden"}>${t("searchPoolNow")}</button>
+            <button type="button" id="uploadWorkTorrent" data-icon="upload" class="tool dark-tool" aria-describedby="searchWorkState" ${torrentConfigured && submitEnabled ? "" : "hidden"}>${t("uploadTorrent")}</button>
+            <button type="button" id="submitWorkTorrent" data-icon="download" class="primary" aria-describedby="torrentResourceActionStatus" ${torrentConfigured ? "" : "hidden"} disabled>${t("submitTorrent")}</button>
+          </div>
+        </div>
+        <input id="uploadTorrentFile" type="file" accept=".torrent,application/x-bittorrent" hidden>
+        <div class="resource-feedback">
+          <p class="resource-status muted" id="torrentResourceActionStatus" role="status"></p>
+          <button type="button" id="torrentActionNext" class="tool dark-tool" data-icon="refresh" hidden></button>
+        </div>
+        <p class="resource-status muted" id="searchWorkState" role="status"></p>
+        ${torrentConfigured ? "" : setup("qBittorrent", "torrentRequiresQbt")}
+        <div id="detailDownloadTasks" class="download-tasks" hidden></div>
+        <div id="relatedTorrentWorks" class="resource-search-actions" hidden></div>
+        <details class="native-torrents" ${torrentConfigured ? "" : "hidden"} ${expandedTorrentWorks.has(work.id) ? "open" : ""}>
+          <summary>${t("resourceCandidates")} <small id="detailTorrentCounts"></small></summary>
+          <div id="detailTorrentList" class="torrent-list"></div>
+        </details>
+      </section>
+    </div>
+  </section>`;
+}
+function mountDownloadTasks(root, initial, { batch = false, refresh, active = () => true } = {}) {
+  const states = {
+    stopped: "torrentTaskStopped", paused: "torrentTaskPaused", queued: "torrentTaskQueued",
+    waiting: "torrentTaskWaiting", downloading: "torrentTaskDownloading", complete: "torrentTaskComplete",
+    checking_library: "torrentTaskCheckingLibrary", unfiled: "torrentTaskUnfiled",
+    missing: "torrentTaskMissing", error: "torrentTaskError", unknown: "torrentTaskUnknown",
+  };
+  let items = initial, busy = false, checking = false, message = "", wakeHashes = [];
+  const checked = new Set(), errors = new Map(), startable = (item) => ["stopped", "paused"].includes(item.state);
+  function render() {
+    if (!active()) return;
+    root.hidden = !items.length && !message;
+    const actions = capabilities.submissionEnabled, count = items.filter((item) => startable(item) && checked.has(item.infoHash)).length;
+    root.innerHTML = `<div class="download-task-heading"><b>${t("torrentTasks")}</b>${refresh ? `<button type="button" class="text-button" data-task-refresh data-icon="refresh" ${busy || checking ? "disabled" : ""}>${t("refresh")}</button>` : ""}</div>
+      <div class="download-task-list">${items.map((item) => {
+        const key = esc(item.infoHash), canStart = actions && startable(item), problem = errors.get(item.infoHash);
+        return `<div class="download-task-row"><div class="download-task-title">${batch && canStart ? `<input type="checkbox" data-task-pick="${key}" aria-label="${esc(item.title)}" ${checked.has(item.infoHash) ? "checked" : ""} ${busy || checking ? "disabled" : ""}>` : ""}<span title="${esc(item.title)}">${esc(item.title)}</span></div>
+          <div class="download-task-action"><span class="download-task-badge" data-state="${esc(item.state)}">${t(states[item.state] || states.unknown)}</span>
+          ${!batch && canStart ? `<button type="button" class="tool dark-tool" data-task-start="${key}" data-icon="play" ${busy || checking ? "disabled" : ""}>${t(item.state === "paused" ? "torrentResume" : "torrentStart")}</button>` : ""}</div>
+          ${problem || item.state === "unfiled" ? `<p class="resource-status muted">${esc(problem || t("torrentTaskUnfiledHelp"))}</p>` : ""}</div>`;
+      }).join("")}</div><div class="resource-feedback">
+      <p class="resource-status muted" role="status">${esc(message)}</p>
+      ${wakeHashes.length ? `<button type="button" class="tool dark-tool" data-wake-tasks data-icon="play">${t("torrentWakeStart")}</button>`
+        : batch && actions && items.some(startable) ? `<button type="button" class="primary" data-task-start-selected data-icon="play" ${busy || !count ? "disabled" : ""}>${t("torrentStartSelected")}${count ? ` (${fmt(count)})` : ""}</button>` : ""}</div>`;
+    root.querySelectorAll("[data-task-start]").forEach((button) => {
+      button.onclick = () => apply([button.dataset.taskStart]);
+    });
+    const confirmButton = root.querySelector("[data-task-start-selected]");
+    if (confirmButton) confirmButton.onclick = () => apply(items.filter((item) => startable(item) && checked.has(item.infoHash)).map((item) => item.infoHash));
+    const wakeButton = root.querySelector("[data-wake-tasks]");
+    if (wakeButton) wakeButton.onclick = () => apply(wakeHashes, true);
+    const refreshButton = root.querySelector("[data-task-refresh]");
+    if (refreshButton) refreshButton.onclick = reload;
+    root.querySelectorAll("[data-task-pick]").forEach((input) => {
+      input.onchange = () => {
+        if (input.checked) checked.add(input.dataset.taskPick);
+        else checked.delete(input.dataset.taskPick);
+        wakeHashes = [];
+        message = "";
+        render();
+        root.querySelector(`[data-task-pick="${input.dataset.taskPick}"]`)?.focus({ preventScroll: true });
+      };
+    });
+  }
+  async function reload() {
+    if (!refresh || busy || checking || !active()) return;
+    checking = true;
+    render();
+    try {
+      items = await refresh();
+      message = "";
+      wakeHashes = [];
+      errors.clear();
+    } catch (error) {
+      message = error.message;
+    } finally {
+      checking = false;
+      render();
+    }
+  }
+  async function apply(hashes, wakeLibrary = false) {
+    if (busy || checking || !hashes.length || !active()) return;
+    busy = true;
+    wakeHashes = [];
+    message = t("torrentStarting");
+    hashes.forEach((key) => errors.delete(key));
+    render();
+    try {
+      const outcome = await postResourceAction("/api/torrent-downloads/start", { hashes, wakeLibrary }, 45000);
+      const byHash = new Map((outcome.items || []).map((item) => [item.infoHash, item]));
+      items = items.map((item) => {
+        const result = byHash.get(item.infoHash);
+        if (!result) return item;
+        if (result.error) {
+          errors.set(item.infoHash, localizedError(result.error));
+          return item;
+        }
+        checked.delete(item.infoHash);
+        return { ...item, state: result.state };
+      });
+      message = "";
+      search({ background: true }).catch(() => {});
+    } catch (error) {
+      message = error.message;
+      if (isLibrarySleeping(error)) wakeHashes = [...hashes];
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+  if (refresh) root.addEventListener("download-tasks-changed", reload);
+  render();
+  return reload;
+}
+function renderDetailResourceChoices(id, torrents, aniResources, { expand = false } = {}) {
+  const choices = resourceChoices(torrents, aniResources, id);
+  const root = $("detailResourceChoices");
+  const providerResources = (provider) => choices.map((group, index) =>
+    group.provider === provider ? resourceChoiceHtml(group, id, index) : "").join("");
+  const torrentDetails = root.querySelector(".native-torrents");
+  if (expand) {
+    torrentDetails.open = true;
+    expandedTorrentWorks.add(id);
+  }
+  const variants = choices.filter((group) => group.provider === "torrent").flatMap((group) => group.variants);
+  $("detailTorrentCounts").textContent = variants.length ? interpolate(t("torrentPreferenceCounts"), {
+    matching: fmt(variants.filter((row) => row.eligible).length),
+    other: fmt(variants.filter((row) => row.canOverride).length),
+  }) : "";
+  const focused = root.contains(document.activeElement) ? document.activeElement : null,
+    focusedValue = focused?.closest("[data-resource-choice]")?.querySelector('input[type="radio"]')?.value;
+  for (const [provider, listId] of [["ani-rss", "detailAniResourceList"], ["torrent", "detailTorrentList"]]) {
+    const list = $(listId), markup = providerResources(provider)
+      || (provider === "ani-rss" && !capabilities.aniRssCredentialConfigured ? "" : `<p class="muted">${t("noTorrent")}</p>`);
+    list.hidden = !markup;
+    if (renderedContents.get(list) !== markup) {
+      list.innerHTML = markup;
+      renderedContents.set(list, markup);
+    }
+  }
+  if (focusedValue && !focused.isConnected) {
+    const control = [...root.querySelectorAll('input[type="radio"]')].find((input) => input.value === focusedValue);
+    (focused.matches("select") ? control?.closest("[data-resource-choice]")?.querySelector("select") || control : control)?.focus({ preventScroll: true });
+  }
+  torrentDetails.ontoggle = (event) => {
+    if (event.target.open) expandedTorrentWorks.add(id);
+    else expandedTorrentWorks.delete(id);
+  };
+  root
+    .querySelectorAll(`input[name="resource-${id}"]`)
+    .forEach(
+      (r) =>
+        (r.onchange = () => {
+          const [provider, value] = r.value.split(":", 2);
+          if (provider === "ani-rss") {
+            resourceSelections.set(id, value);
+            torrentSelections.delete(id);
+          } else {
+            torrentSelections.set(id, value);
+            resourceSelections.delete(id);
+          }
+          if (r.dataset.policyOverride === "true") policyOverrides.set(id, r.value);
+          else policyOverrides.delete(id);
+          renderedContents.delete($("detailAniResourceList"));
+          renderedContents.delete($("detailTorrentList"));
+          if (!resourceWorkBusy(id)) {
+            $("aniResourceActionStatus").textContent = "";
+            $("torrentResourceActionStatus").textContent = "";
+            $("torrentActionNext").hidden = true;
+          }
+          updateDetailResourceAction(id);
+          selected.add(id);
+          updateSelection();
+          render();
+        }),
+    );
+  root.querySelectorAll("[data-resource-choice]").forEach((row) => {
+    const select = row.querySelector(".resource-variant"), radio = row.querySelector('input[type="radio"]'),
+      variants = choices[Number(row.dataset.resourceChoice)].variants;
+    if (select) select.onchange = () => {
+      const choice = variants[Number(select.value)];
+      if (!choice || !(choice.eligible || choice.canOverride)) return;
+      radio.value = choice.value;
+      radio.disabled = false;
+      radio.dataset.kind = choice.kind;
+      radio.dataset.policyOverride = String(!choice.eligible && choice.canOverride);
+      select.title = choice.title;
+      row.classList.toggle("policy-excluded", !choice.eligible && choice.canOverride);
+      row.classList.remove("disabled");
+      row.querySelector(".torrent-subline > span:first-child").textContent = choice.details;
+      row.querySelector(".torrent-exclusion").textContent = choice.reason;
+      radio.checked = true;
+      radio.onchange();
+    };
+  });
+  updateDetailResourceAction(id);
+}
+
+async function showDetail(id, uploaded = null) {
   detailDialog.dataset.animeId = String(id);
   const generation = ++detailGeneration;
   if ($("detail").dataset.animeId !== String(id) || $("detail").dataset.language !== language) {
@@ -6295,72 +6986,42 @@ async function showDetail(id) {
     episodes = currentEpisode || totalEpisode ? `${currentEpisode ? fmt(currentEpisode) : "?"} / ${totalEpisode ? fmt(totalEpisode) : "?"}` : "",
     factHtml = (className, labelText, value) => value ? `<div class="fact ${className}${value.length > 48 ? " wide-fact" : ""}"><b>${esc(labelText)}</b><span class="fact-value" title="${esc(value)}">${esc(value)}</span></div>` : "",
     summary = localizedSummary(x),
-    aniResources = x.ani_rss?.resources || [],
     subtitleTarget = playableTargets.find((item) => item.path === selectedPlaybackSource && item.subtitleApplicable !== false)
       || playableTargets.find((item) => item.subtitleApplicable !== false),
     libraryContent = libraryHtml({ ...x.library, targets: libraryTargets }, x.id)
       || (playableAniSubscriptions.length ? `<p class="muted">${t("aniRssRemoteOnlyLibrary")}</p>` : `<p class="muted">${t("notInLibrary")}</p>`),
     playbackSourceSelector = playbackSourceHtml(playableTargets, playableAniSubscriptions, selectedPlaybackSource),
-    aniRssManagement = aniSubscriptions.map((subscription) => aniSubscriptionManagementHtml(subscription, id)).join(""),
-    choices = resourceChoices(x.torrents, aniResources, id),
-    providerResources = (provider) => choices.map((group, index) => group.provider === provider ? resourceChoiceHtml(group, id, index) : "").join(""),
-    resourceList = `<section class="resource-provider ani-rss-resources"><h4>${t("aniRssSubscriptionResources")}</h4><div class="torrent-list">${providerResources("ani-rss") || `<p class="muted">${t("noTorrent")}</p>`}</div>${aniResources.length ? `<small class="muted">${t("exactResourceHint")}</small>` : ""}</section><details class="resource-provider native-torrents" ${expandedTorrentWorks.has(id) || torrentSelections.has(id) ? "open" : ""}><summary>${t("torrentResources")} <small>(${choices.filter((group) => group.provider === "torrent").length})</small></summary><div class="torrent-list">${providerResources("torrent") || `<p class="muted">${t("noTorrent")}</p>`}</div></details>`,
-    hasEligibleResource = (x.torrents || []).some((y) => y.eligible || (y.canOverride && policyOverrides.get(id) === `torrent:${y.infoHash}`))
-      || aniResources.some((y) => y.eligible || (y.canOverride && policyOverrides.get(id) === `ani-rss:${y.resourceId}`));
+    aniRssManagement = aniSubscriptions.map((subscription) => aniSubscriptionManagementHtml(subscription, id)).join("");
   if (generation !== detailGeneration) return;
   $("detail").innerHTML =
-    `<div class="detail-hero"><header class="detail-intro"><div class="detail-meta-row"><span class="date">${esc(localMonth(x.start_month))} · ${esc(label("media", x.media_code))}</span><div class="detail-visibility">${x.hidden ? `<span class="muted">${t("workHidden")}</span>` : ""}${visibilityButton(x.bgm_id, x.id, x.hidden)}</div></div><h2>${esc(preferred(x))}</h2>${detailSubtitleRow}</header><div class="detail-overview ${imagesEnabled ? "with-poster" : ""}">${imagesEnabled ? `<div class="detail-cover" data-cover="${x.id}"><button type="button" class="cover-reload" data-cover-reload="${x.id}" data-icon="refresh">${t("reloadImage")}</button></div>` : ""}<div class="detail-grid">${factHtml("country-fact", t("country"), countries)}${factHtml("source-type-fact", t("sourceType"), sourceType)}${factHtml("episodes-fact", t("episodes"), episodes)}${factHtml("original-name-fact", t("originalName"), originalName)}${factHtml("original-author-fact", t("originalAuthor"), originalAuthors)}${factHtml("director-fact", t("director"), directors)}${factHtml("series-composition-fact", t("seriesComposition"), seriesComposition)}${factHtml("character-design-fact", t("characterDesign"), characterDesign)}${factHtml("music-fact", t("music"), music)}${factHtml("studio-fact", t("studio"), studios)}${factHtml("tags-fact", t("tag"), displayTags)}</div></div></div><div class="detail-section-heading playback-title"><h3>${t("playback")}</h3></div>${playbackSourceSelector}<div id="detailPlayback">${playbackHtml(playbackState)}</div>${aniRssManagement}<section id="detailResources" class="detail-resources"><h3>${t("torrents")}</h3><p id="resourceChoiceHint" class="muted resource-choice-hint">${hasEligibleResource ? t("resourcePickHint") : ""}</p><div class="torrent-list">${resourceList || `<p class="muted">${t("noTorrent")}</p>`}</div><div class="resource-search-actions"><button type="button" id="searchWorkTorrents" data-icon="search" class="tool dark-tool" ${capabilities.qbtCredentialConfigured ? "" : "hidden"}>${t("searchPoolNow")}</button><button type="button" id="searchAniRss" data-icon="search" class="tool dark-tool">${t("searchAniRss")}</button><button type="button" id="startWorkDownload" data-icon="download" class="primary" ${hasEligibleResource ? "" : "disabled"}>${t("previewPlan")}</button>${followButton(x, "all")}<small id="searchWorkState" class="muted" role="status"></small></div></section><div class="detail-section-heading library-heading"><h3>${t("library")}</h3></div>${libraryContent}${subtitleToolsHtml(subtitleTarget)}<h3>${t("titles")}</h3><ul class="list">${titles}</ul><h3>${t("cast")}</h3><ul class="list">${cast}</ul>${others.length ? `<details><summary>${t("allCast")}</summary><ul class="list">${allCast}</ul></details>` : ""}<h3>${t("relations")}</h3><ul class="list">${relations}</ul><h3>${t("summary")}</h3><p class="summary-text">${esc(summary || "—").replace(/\n/g, "<br>")}</p><p class="source">Bangumi Archive · <a href="${esc(x.source_url)}" target="_blank" rel="noreferrer">BGM #${x.bgm_id}</a></p>`;
+    `<div class="detail-hero"><header class="detail-intro"><div class="detail-meta-row"><span class="date">${esc(localMonth(x.start_month))} · ${esc(label("media", x.media_code))}</span><div class="detail-visibility">${x.hidden ? `<span class="muted">${t("workHidden")}</span>` : ""}${visibilityButton(x.bgm_id, x.id, x.hidden)}</div></div><h2>${esc(preferred(x))}</h2>${detailSubtitleRow}</header><div class="detail-overview ${imagesEnabled ? "with-poster" : ""}">${imagesEnabled ? `<div class="detail-cover" data-cover="${x.id}"><button type="button" class="cover-reload" data-cover-reload="${x.id}" data-icon="refresh">${t("reloadImage")}</button></div>` : ""}<div class="detail-grid">${factHtml("country-fact", t("country"), countries)}${factHtml("source-type-fact", t("sourceType"), sourceType)}${factHtml("episodes-fact", t("episodes"), episodes)}${factHtml("original-name-fact", t("originalName"), originalName)}${factHtml("original-author-fact", t("originalAuthor"), originalAuthors)}${factHtml("director-fact", t("director"), directors)}${factHtml("series-composition-fact", t("seriesComposition"), seriesComposition)}${factHtml("character-design-fact", t("characterDesign"), characterDesign)}${factHtml("music-fact", t("music"), music)}${factHtml("studio-fact", t("studio"), studios)}${factHtml("tags-fact", t("tag"), displayTags)}</div></div></div><div class="detail-section-heading playback-title"><h3>${t("playback")}</h3></div>${playbackSourceSelector}<div id="detailPlayback">${playbackHtml(playbackState)}</div><div id="detailAniManagement">${aniRssManagement}</div>${detailResourcesHtml(x)}<div class="detail-section-heading library-heading"><h3>${t("library")}</h3></div>${libraryContent}${subtitleToolsHtml(subtitleTarget)}<h3>${t("titles")}</h3><ul class="list">${titles}</ul><h3>${t("cast")}</h3><ul class="list">${cast}</ul>${others.length ? `<details><summary>${t("allCast")}</summary><ul class="list">${allCast}</ul></details>` : ""}<h3>${t("relations")}</h3><ul class="list">${relations}</ul><h3>${t("summary")}</h3><p class="summary-text">${esc(summary || "—").replace(/\n/g, "<br>")}</p><p class="source">Bangumi Archive · <a href="${esc(x.source_url)}" target="_blank" rel="noreferrer">BGM #${x.bgm_id}</a></p>`;
   bindCoverReloadButtons($("detail"));
-  $("detail").querySelector(".native-torrents").ontoggle = (event) => {
-    if (event.target.open) expandedTorrentWorks.add(id);
-    else expandedTorrentWorks.delete(id);
-  };
-  $("detail")
-    .querySelectorAll(`input[name="resource-${id}"]`)
-    .forEach(
-      (r) =>
-        (r.onchange = () => {
-          const [provider, value] = r.value.split(":", 2);
-          if (provider === "ani-rss") {
-            resourceSelections.set(id, value);
-            torrentSelections.delete(id);
-          } else {
-            torrentSelections.set(id, value);
-            resourceSelections.delete(id);
-          }
-          if (r.dataset.policyOverride === "true") policyOverrides.set(id, r.value);
-          else policyOverrides.delete(id);
-          $("startWorkDownload").disabled = false;
-          updateDetailResourceAction();
-          selected.add(id);
-          updateSelection();
-          render();
-        }),
-    );
-  $("detail").querySelectorAll("[data-resource-choice]").forEach((row) => {
-    const select = row.querySelector(".resource-variant"), radio = row.querySelector('input[type="radio"]'),
-      variants = choices[Number(row.dataset.resourceChoice)].variants;
-    if (select) select.onchange = () => {
-      const choice = variants[Number(select.value)];
-      if (!choice || !(choice.eligible || choice.canOverride)) return;
-      radio.value = choice.value;
-      radio.disabled = false;
-      radio.dataset.policyOverride = String(!choice.eligible && choice.canOverride);
-      select.title = choice.title;
-      row.classList.toggle("policy-excluded", !choice.eligible && choice.canOverride);
-      row.classList.remove("disabled");
-      row.querySelector(".torrent-subline > span:first-child").textContent = choice.details;
-      row.querySelector(".torrent-exclusion").textContent = choice.reason;
-      radio.checked = true;
-      radio.onchange();
+  const active = () => generation === detailGeneration && detailDialog.open;
+  $("detailResources").querySelectorAll("[data-resource-connection]").forEach((button) => {
+    button.onclick = () => {
+      const credential = button.dataset.resourceConnection === "aniRssEndpoint"
+        ? "aniRssCredentialConfigured" : "qbtCredentialConfigured";
+      $("settingsDialog").addEventListener("close", () => {
+        if (!active() || !capabilities[credential]) return;
+        showDetail(id).then(() => requestAnimationFrame(() => $("detailResources")?.scrollIntoView({ block: "start" }))).catch(() => {});
+      }, { once: true });
+      openSettings();
+      $("settingsTab-connections").click();
+      const endpoint = $(button.dataset.resourceConnection);
+      endpoint.closest("fieldset").scrollIntoView({ block: "start" });
+      if (!endpoint.disabled) endpoint.focus({ preventScroll: true });
     };
   });
+  const refreshDownloadTasks = mountDownloadTasks($("detailDownloadTasks"), x.downloadTasks || [], {
+    active, refresh: async () => (await api(`/api/anime/${id}/torrent-downloads`, { timeoutMs: 8000 })).items || [],
+  });
+  if (x.downloadTasks?.length) refreshDownloadTasks();
+  let torrents = x.torrents || [], aniResources = x.ani_rss?.resources || [], uploadedHash = "";
+  const renderChoices = (options) => renderDetailResourceChoices(id, torrents, aniResources, options);
+  renderChoices();
   $("detail").querySelectorAll(".audit-work").forEach((button) => {
     button.onclick = () => verifyWorkLibrary(button, id, generation);
   });
-  $("startWorkDownload").dataset.defaultProvider = !(x.torrents || []).some((row) => row.eligible)
-    && aniResources.some((row) => row.eligible) ? "ani-rss" : "torrent";
-  updateDetailResourceAction();
   if ($("playbackSource")) $("playbackSource").onchange = (event) => {
     playbackSources.set(id, event.target.value);
     playbackEditions.delete(id);
@@ -6403,58 +7064,147 @@ async function showDetail(id) {
       } catch (error) { state.textContent = error.message; applyButton.disabled = false; }
     };
   });
+  const relatedTorrentWorks = $("relatedTorrentWorks");
+  function showRelatedTorrentWorks(works, uploaded = null) {
+    if (!works.length) return;
+    const key = works.map((work) => work.id).join(",");
+    if (!uploaded && (relatedTorrentWorks.dataset.uploaded === "true" || relatedTorrentWorks.dataset.works === key)) return;
+    relatedTorrentWorks.dataset.uploaded = String(Boolean(uploaded));
+    relatedTorrentWorks.dataset.works = key;
+    relatedTorrentWorks.replaceChildren();
+    relatedTorrentWorks.hidden = false;
+    const label = document.createElement("small");
+    label.className = "muted";
+    label.textContent = t(uploaded ? "torrentUploadRelated" : "torrentRelatedResults");
+    relatedTorrentWorks.append(label);
+    for (const work of works) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "tool dark-tool";
+      button.textContent = work.title;
+      button.onclick = () => showDetail(work.id, uploaded).catch(() => {});
+      relatedTorrentWorks.append(button);
+    }
+  }
+  function selectUploadedTorrent(result) {
+    const status = $("searchWorkState"), candidate = result.candidate;
+    if (candidate.submitted) {
+      status.textContent = t("torrentAlreadySubmitted");
+      return;
+    }
+    uploadedHash = candidate.infoHash;
+    torrents = [candidate, ...torrents.filter((row) => row.infoHash !== uploadedHash)];
+    torrentSelections.set(id, uploadedHash);
+    resourceSelections.delete(id);
+    if (!candidate.eligible && candidate.canOverride) policyOverrides.set(id, "torrent:" + uploadedHash);
+    else policyOverrides.delete(id);
+    status.textContent = t("torrentUploadSelect");
+    renderChoices({ expand: true });
+    $("submitWorkTorrent").closest(".resource-provider").scrollIntoView({ block: "start" });
+  }
+  if (uploaded?.animeId === id) selectUploadedTorrent(uploaded);
+  const uploadButton = $("uploadWorkTorrent"), uploadFile = $("uploadTorrentFile");
+  if (uploadButton && uploadFile) {
+    uploadButton.onclick = () => uploadFile.click();
+    uploadFile.onchange = async () => {
+      const file = uploadFile.files[0], status = $("searchWorkState");
+      uploadFile.value = "";
+      if (!file) return;
+      if (!file.name.toLowerCase().endsWith(".torrent") || file.size < 1 || file.size > 16 * 1024 * 1024) {
+        status.textContent = t("torrentUploadInvalid");
+        return;
+      }
+      uploadButton.disabled = true;
+      status.textContent = t("torrentUploadChecking");
+      try {
+        const result = await api("/api/anime/" + id + "/torrents/upload", {
+          method: "POST", headers: { "Content-Type": "application/x-bittorrent" }, body: file, timeoutMs: 45000,
+        });
+        if (generation !== detailGeneration || !detailDialog.open) return;
+        if (result.animeId === id) selectUploadedTorrent(result);
+        else {
+          status.textContent = "";
+          showRelatedTorrentWorks([{ id: result.animeId, title: result.title }], result);
+        }
+      } catch (error) {
+        if (generation === detailGeneration) status.textContent = error.message;
+      } finally {
+        uploadButton.disabled = false;
+      }
+    };
+  }
   if ($("searchWorkTorrents"))
     $("searchWorkTorrents").onclick = async () => {
       const button = $("searchWorkTorrents"), status = $("searchWorkState");
       button.disabled = true; status.textContent = t("searchPoolRunning");
+      expandedTorrentWorks.add(id);
+      $("detailResourceChoices").querySelector(".native-torrents").open = true;
       try {
         await api(`/api/anime/${id}/torrents/search`, { method: "POST" });
+        let revision = 0, errors = 0;
         const poll = async () => {
-          if (generation !== detailGeneration || !detailDialog.open) return;
+          if (!active()) return;
           try {
-            const job = await api(`/api/anime/${id}/torrents/search`);
-            if (generation !== detailGeneration || !detailDialog.open) return;
-            if (generation !== detailGeneration || !detailDialog.open) return;
+            const job = await api(`/api/anime/${id}/torrents/search?after=${revision}`, { timeoutMs: 6000 });
+            if (!active()) return;
+            errors = 0;
+            if (job.torrents) {
+              const first = revision === 0;
+              revision = job.revision;
+              const staged = torrents.find((row) => row.infoHash === uploadedHash);
+              torrents = staged && !job.torrents.some((row) => row.infoHash === uploadedHash)
+                ? [staged, ...job.torrents] : job.torrents;
+              renderChoices({ expand: first });
+              if (first && document.activeElement === button) $("detailResources").scrollIntoView({ block: "start", behavior: "smooth" });
+            }
+            if (job.related?.length) showRelatedTorrentWorks(job.related);
             if (job.state === "running") {
-              status.textContent = job.sourcesTotal ? t("torrentSearchProgress").replace("{done}", job.sourcesDone || 0)
-                .replace("{total}", job.sourcesTotal).replace("{found}", job.found || 0) : t("searchPoolRunning");
-              setTimeout(poll, 1000); return;
+              const progress = job.sourcesTotal ? interpolate(t("torrentSearchProgress"),
+                { done: job.sourcesDone || 0, total: job.sourcesTotal, found: job.found || 0 })
+                : t(job.phase === "torrent_mapping" ? "torrentPreparing" : "searchPoolRunning");
+              status.textContent = [progress, job.checked ? interpolate(t("torrentChecked"), { count: fmt(job.checked) }) : ""]
+                .filter(Boolean).join(" · ");
+              setTimeout(poll, 1000);
+              return;
             }
-            if (job.state === "failed") { status.textContent = t("torrentSearchFailed"); button.disabled = false; return; }
-            expandedTorrentWorks.add(id);
-            await showDetail(id);
-            const message = job.sourcesFailed ? t("torrentSearchPartial") : job.saved ? t("searchPoolDone") : t("searchPoolNone");
-            if (Number(detailDialog.dataset.animeId) === id && detailDialog.open) {
-              $("searchWorkState").textContent = message;
-              const section = $("detailResources"), choices = [...section.querySelectorAll('.native-torrents input[type="radio"]')];
-              $("resourceChoiceHint").textContent = choices.some((choice) => !choice.disabled)
-                ? t("resourcePickHint") : choices.length ? t("resourceExcludedHint") : job.saved ? t("resourceUnmappedHint") : t("searchPoolNone");
-              section.scrollIntoView({ block: "start", behavior: "smooth" });
-              const first = choices.find((choice) => !choice.disabled);
-              if (first) first.focus({ preventScroll: true });
-            }
-          } catch (error) { status.textContent = error.message; button.disabled = false; }
+            const reason = { index_failed: "torrentIndexFailed",
+              source_unavailable: revision ? "torrentSearchPartial" : "torrentSearchFailed", partial_sources: "torrentSearchPartial" }[job.reason];
+            status.textContent = t(reason || (job.mapped ? "torrentCandidatesReady" : job.saved ? "resourceUnmappedHint" : "searchPoolNone"));
+            button.disabled = false;
+          } catch (error) {
+            if (!active()) return;
+            if (++errors < 3) { setTimeout(poll, 1200); return; }
+            status.textContent = error.message;
+            button.disabled = false;
+          }
         };
         setTimeout(poll, 500);
       } catch (error) { status.textContent = error.message; button.disabled = false; }
     };
-  if ($("searchAniRss"))
-    $("searchAniRss").onclick = async () => {
-      const button = $("searchAniRss"), status = $("searchWorkState");
-      button.disabled = true; status.textContent = t("searchPoolRunning");
+  async function refreshAniChoices() {
+    const current = await api(`/api/anime/${id}?language=${encodeURIComponent(language)}`);
+    if (!active()) return;
+    aniResources = current.ani_rss?.resources || [];
+    $("detailAniManagement").innerHTML = (current.ani_rss?.subscriptions || [])
+      .map((subscription) => aniSubscriptionManagementHtml(subscription, id)).join("");
+    renderChoices();
+  }
+  $("searchAniRss").onclick = async () => {
+      const button = $("searchAniRss"), status = $("aniResourceSearchStatus");
+      button.disabled = true; status.textContent = t("searchingAniRss");
       try {
         await api(`/api/anime/${id}/ani-rss/search`, { method: "POST" });
         const poll = async () => {
-          if (generation !== detailGeneration || !detailDialog.open) return;
+          if (!active()) return;
           try {
             const job = await api(`/api/anime/${id}/ani-rss/search`);
-            if (generation !== detailGeneration || !detailDialog.open) return;
-            if (generation !== detailGeneration || !detailDialog.open) return;
+            if (!active()) return;
             if (job.state === "running") { setTimeout(poll, 900); return; }
-            if (job.state === "failed") { status.textContent = job.error || t("failed"); button.disabled = false; return; }
+            if (job.state === "failed") { status.textContent = localizedError(job.error || "") || t("failed"); button.disabled = false; return; }
             status.textContent = job.found ? t("searchPoolDone") : t("searchPoolNone");
-            await search();
-            setTimeout(() => { if (generation === detailGeneration && detailDialog.open) showDetail(id); }, 650);
+            await refreshAniChoices();
+            search({ background: true }).catch(() => {});
+            button.disabled = false;
           } catch (error) {
             status.textContent = error.message;
             button.disabled = false;
@@ -6466,15 +7216,83 @@ async function showDetail(id) {
         button.disabled = false;
       }
     };
-  if ($("startWorkDownload"))
-    $("startWorkDownload").onclick = () => {
-      selected.add(id);
-      updateSelection();
-      detailDialog.close();
-      createPlan("default", { animeIds: [id], torrentSelections: Object.fromEntries([...torrentSelections].filter(([key]) => key === id)),
-        resourceSelections: Object.fromEntries([...resourceSelections].filter(([key]) => key === id)),
-        policyOverrides: Object.fromEntries([...policyOverrides].filter(([key]) => key === id)) });
-    };
+  function submitWorkResource(provider, { wake = false } = {}) {
+    const choice = checkedDetailResource();
+    if (!choice || !choice.value.startsWith(provider + ":") || resourceWorkBusy(id)) return;
+    const override = choice.dataset.policyOverride === "true",
+      reason = choice.closest("[data-resource-choice]").querySelector(".torrent-exclusion").textContent,
+      status = $(provider === "ani-rss" ? "aniResourceActionStatus" : "torrentResourceActionStatus"),
+      value = choice.value.slice(provider.length + 1);
+    const torrent = provider === "torrent", next = $("torrentActionNext"), submissionKey = `${id}:${choice.value}`,
+      previous = torrent ? detailTorrentSubmissions.get(submissionKey) : null,
+      selection = new Map([[id, planSelectionValue(id)]]);
+    if (override && !wake && !previous && !confirm([reason, t("forcePolicyNotice")].filter(Boolean).join("\n\n"))) return;
+    next.hidden = true;
+    submittingResourceWorks.add(id);
+    updateSelection();
+    updateDetailResourceAction(id);
+    status.textContent = t("submitting");
+    return run();
+
+    async function run() {
+      try {
+        if (provider === "ani-rss") {
+          await subscribeAniRssResource(value, override, Number(x.bgm_id));
+          status.textContent = t(choice.dataset.kind === "collection" ? "submitAccepted" : "radarSubscriptionDone");
+          loadRadar();
+        } else {
+          let attempt = previous;
+          if (!attempt) {
+            const plan = await requestPlan({ animeIds: [id], routingMode: "torrent", wakeLibrary: wake,
+              torrentSelections: { [id]: value }, singleTorrent: value === uploadedHash,
+              policyOverrides: override ? { [id]: choice.value } : {} });
+            if (!plan.taskCount) {
+              status.textContent = t(plan.skippedWorks?.length ? "torrentUnavailable" : "planNoDownload");
+              return;
+            }
+            attempt = { id: plan.planId, accepted: false };
+            detailTorrentSubmissions.set(submissionKey, attempt);
+          }
+          if (!attempt.accepted) {
+            try {
+              await submitDownloadPlan(attempt.id, wake);
+              attempt.accepted = true;
+            } catch (error) {
+              if (error.status && !isLibrarySleeping(error)) detailTorrentSubmissions.delete(submissionKey);
+              throw error;
+            }
+          }
+          status.textContent = t("submitAccepted");
+          const result = await waitForTorrentSubmission(attempt.id);
+          if (!result) {
+            status.textContent = t("submissionPending");
+            showActionOption(next, "checkSubmission", () => submitWorkResource("torrent"));
+            return;
+          }
+          detailTorrentSubmissions.delete(submissionKey);
+          if (result.state !== "submitted") throw submissionResultError(result);
+          status.textContent = t("torrentStoppedReady");
+          refreshDetailDownloadTasks(new Set([id]));
+        }
+        confirmPlanSelections(selection);
+        if (active()) renderChoices();
+        if (provider === "ani-rss" && active()) refreshAniChoices().catch(() => {});
+        search({ background: true }).catch(() => {});
+      } catch (error) {
+        status.textContent = friendlyPlanError(error);
+        if (torrent && isLibrarySleeping(error))
+          showActionOption(next, "wakeAndSubmit", () => submitWorkResource("torrent", { wake: true }));
+        else if (torrent && !error.status && detailTorrentSubmissions.has(submissionKey))
+          showActionOption(next, "checkSubmission", () => submitWorkResource("torrent"));
+      } finally {
+        submittingResourceWorks.delete(id);
+        updateSelection();
+        if ($("detail").dataset.animeId === String(id)) updateDetailResourceAction(id);
+      }
+    }
+  }
+  $("subscribeWorkAniRss").onclick = () => submitWorkResource("ani-rss");
+  $("submitWorkTorrent").onclick = () => submitWorkResource("torrent");
   $("detail").querySelectorAll(".copy-library-path").forEach((button) => {
     button.onclick = async () => {
       if (!await copyPlainText(button.dataset.copyPath)) return;
@@ -6509,6 +7327,21 @@ async function showDetail(id) {
       else playbackEditions.delete(id);
       showDetail(id).catch((error) => alert(error.message));
     };
+    let pageBusy=false;
+    async function changeEpisodePage(extra) {
+      if (pageBusy) return;
+      pageBusy=true;
+      const controls=[...$("detailPlayback").querySelectorAll("button,select,input")]; controls.forEach((node) => { node.disabled=true; });
+      try {
+        const result=await api(`${playbackUrl}&${new URLSearchParams(extra)}`);
+        if (generation === detailGeneration && detailDialog.open) renderDetailPlayback(result);
+      } catch (error) {
+        if (generation === detailGeneration && detailDialog.open) { const message=document.createElement("p"); message.className="playback-error error"; message.textContent=error.message; $("detailPlayback").querySelector(".playback-error")?.remove(); $("detailPlayback").append(message); }
+      } finally { pageBusy=false; controls.forEach((node) => { node.disabled=false; }); }
+    }
+    if ($("playbackSegment")) $("playbackSegment").onchange=(event) => changeEpisodePage({segment:event.target.value});
+    if ($("playbackJumpGo")) $("playbackJumpGo").onclick=() => { if ($("playbackJump").value && $("playbackJump").reportValidity()) changeEpisodePage({episode:$("playbackJump").value}); };
+    if ($("playbackJump")) $("playbackJump").onkeydown=(event) => { if (event.key === "Enter") { event.preventDefault(); $("playbackJumpGo").click(); } };
     $("detailPlayback").querySelectorAll("[data-player]").forEach((button) => {
       button.onclick = async () => {
         const buttons = $("detailPlayback").querySelectorAll("[data-player]");
@@ -6525,52 +7358,164 @@ async function showDetail(id) {
     queueCoverElement($("detail").querySelector("[data-cover]"), coverBatch, true);
   }
   requestAnimationFrame(() => {
-    detailDialog.scrollTop = 0;
+    if (!active()) return;
+    if (uploaded?.animeId === id) $("submitWorkTorrent").closest(".resource-provider").scrollIntoView({ block: "start" });
+    else detailDialog.scrollTop = 0;
   });
 }
-function updateDetailResourceAction() {
-  const button = $("startWorkDownload");
-  if (!button) return;
-  const choice = $("detail").querySelector('input[name^="resource-"]:checked'),
-    remote = choice ? choice.value.startsWith("ani-rss:") : button.dataset.defaultProvider === "ani-rss",
-    override = choice?.dataset.policyOverride === "true";
-  button.dataset.i18n = remote ? (override ? "forceSubscribe" : "enableSubscription")
-    : (override ? "forceDownload" : "previewPlan");
-  button.textContent = t(button.dataset.i18n);
-  button.dataset.icon = remote ? "subscribe" : "download";
+function checkedDetailResource() {
+  return $("detailResourceChoices")?.querySelector('input[type="radio"]:checked:not(:disabled)');
+}
+function updateDetailResourceAction(id) {
+  const aniButton = $("subscribeWorkAniRss"), torrentButton = $("submitWorkTorrent");
+  if (!aniButton || !torrentButton) return;
+  const choice = checkedDetailResource(),
+    blocked = !choice || resourceWorkBusy(id) || !capabilities.submissionEnabled;
+  aniButton.disabled = blocked || !choice.value.startsWith("ani-rss:");
+  torrentButton.disabled = blocked || !choice.value.startsWith("torrent:");
+  aniButton.textContent = choice?.dataset.kind === "collection" ? t("collectionViaAniRss") : t("subscribeViaAniRss");
+}
+function refreshDetailDownloadTasks(ids) {
+  if (detailDialog.open && ids.has(Number($("detail").dataset.animeId))) {
+    $("detailDownloadTasks")?.dispatchEvent(new Event("download-tasks-changed"));
+  }
+}
+function resourceWorkBusy(id) {
+  return submittingResourceWorks.has(id) || radarSubmittingSubscriptions.has(id);
+}
+function actionablePlanSelection() {
+  return [...selected].filter((id) => !resourceWorkBusy(id));
+}
+function planSelectionValue(id, request = null) {
+  const torrent = request ? request.torrentSelections?.[id] : torrentSelections.get(id);
+  const resource = request ? request.resourceSelections?.[id] : resourceSelections.get(id);
+  return torrent ? "torrent:" + torrent : resource ? "ani-rss:" + resource : "";
+}
+function clearPlanSelection(id) {
+  selected.delete(id);
+  torrentSelections.delete(id);
+  resourceSelections.delete(id);
+  policyOverrides.delete(id);
+  document.querySelectorAll(`[data-select="${id}"], [data-graph-select="${id}"]`)
+    .forEach((input) => { input.checked = false; });
+  if ($("detail").dataset.animeId === String(id)) {
+    $("detailResourceChoices")?.querySelectorAll('input[type="radio"]:checked')
+      .forEach((input) => { input.checked = false; });
+    updateDetailResourceAction(id);
+  }
+}
+function confirmPlanSelections(snapshot) {
+  for (const [id, value] of snapshot) {
+    if (planSelectionValue(id) === value) clearPlanSelection(id);
+  }
+  updateSelection();
 }
 function updateSelection() {
-  $("selectionBar").hidden = !selected.size;
-  $("selectionCount").textContent = selected.size;
-  $("createPlan").disabled = !selected.size;
+  const count = actionablePlanSelection().length;
+  $("selectionBar").hidden = !count;
+  $("selectionCount").textContent = count;
+  $("createPlan").disabled = !count;
 }
-async function createPlan(routingMode = "default", originalRequest = null) {
+function postResourceAction(url, data, timeoutMs) {
+  return api(url, {
+    method: "POST", timeoutMs,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+}
+function isLibrarySleeping(error) {
+  return String(error?.code || "").includes("local_library_sleeping") || error?.message === t("librarySleeping");
+}
+function submissionResultError(result) {
+  const code = result.error || "torrent_submit_failed";
+  const error = new Error(localizedError(code));
+  error.code = code;
+  return error;
+}
+function showActionOption(button, labelKey, onClick) {
+  button.textContent = t(labelKey);
+  button.onclick = onClick;
+  button.hidden = false;
+}
+function subscribeAniRssResource(resource, policyOverride, expectedBgmId) {
+  return postResourceAction(`/api/ani-rss/resources/${encodeURIComponent(resource)}/subscribe`,
+    { policyOverride, expectedBgmId }, 240000);
+}
+async function requestPlan(request) {
+  let plan = await postResourceAction("/api/plans", request);
+  while (plan.state === "building") {
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    plan = await api(`/api/plans/${plan.planId}`);
+  }
+  if (plan.state === "error") throw new Error(localizedError(plan.error) || t("failed"));
+  return plan;
+}
+function getDownloadPlan(id, timeoutMs = 5000) {
+  return api(`/api/plans/${id}?status=1`, { timeoutMs });
+}
+async function submitDownloadPlan(id, wakeLibrary = false) {
+  try {
+    return await postResourceAction(`/api/plans/${id}/submit`, { confirmStopped: true, ...(wakeLibrary ? { wakeLibrary } : {}) }, 30000);
+  } catch (error) {
+    if (!error.status || error.status === 409 || /stale|already submitted/.test(error.message)) {
+      const current = await getDownloadPlan(id).catch(() => null);
+      if (current?.approved) return current;
+    }
+    throw error;
+  }
+}
+async function waitForTorrentSubmission(id) {
+  // The job can finish after its dialog closes. Keep one bounded status poll
+  // per submission and slow down once ordinary short submissions have settled.
+  const deadline = performance.now() + 65 * 60 * 1000;
+  for (let i = 0; performance.now() < deadline; i++) {
+    await new Promise((resolve) => setTimeout(resolve, i < 4 ? 850 : i < 12 ? 2500 : 20000));
+    try {
+      const result = await getDownloadPlan(id);
+      if (!["submitting", "preview"].includes(result.state)) return result;
+    } catch (error) {
+      if ([401, 403, 404].includes(error.status)) return null;
+    }
+  }
+  return null;
+}
+let planGeneration = 0;
+planDialog.addEventListener("close", () => { if (!planDialog.open) planGeneration++; });
+async function createPlan(routingMode = "default", originalRequest = null, { wake = false } = {}) {
   if (typeof routingMode !== "string" || !["default", "ani-rss", "torrent"].includes(routingMode))
     routingMode = "default";
-  const baseRequest = originalRequest || {
-    animeIds: [...selected],
-    torrentSelections: Object.fromEntries(torrentSelections),
-    resourceSelections: Object.fromEntries(resourceSelections),
-    policyOverrides: Object.fromEntries(policyOverrides),
+  const actionable = actionablePlanSelection();
+  const baseRequest = originalRequest ? {
+    ...originalRequest, animeIds: actionable.filter((id) =>
+      originalRequest.animeIds.includes(id) && planSelectionValue(id, originalRequest) === planSelectionValue(id)),
+  } : {
+    animeIds: actionable,
+    torrentSelections: Object.fromEntries([...torrentSelections].filter(([id]) => selected.has(id))),
+    resourceSelections: Object.fromEntries([...resourceSelections].filter(([id]) => selected.has(id))),
+    policyOverrides: Object.fromEntries([...policyOverrides].filter(([id]) => selected.has(id))),
   };
+  if (!baseRequest.animeIds.length) {
+    if (planDialog.open) planDialog.close();
+    return;
+  }
   const request = routingMode === "default" ? { ...baseRequest } : { ...baseRequest, routingMode };
+  if (wake) request.wakeLibrary = true;
   delete request._skippedWorks;
-  try {
-    let p = await api("/api/plans", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
+  const generation = ++planGeneration;
+  const active = () => generation === planGeneration && planDialog.open;
+  const routeButtons = `<div class="plan-route-actions"><button type="button" class="tool ${routingMode === "ani-rss" ? "active" : ""}" data-plan-route="ani-rss" data-icon="subscribe">${t("planUseAniRss")}</button><button type="button" class="tool ${routingMode === "torrent" ? "active" : ""}" data-plan-route="torrent" data-icon="download">${t("planUseTorrent")}</button><button type="button" class="tool ${routingMode === "default" ? "active" : ""}" data-plan-route="default" data-icon="refresh">${t("planRestoreDefault")}</button></div>`;
+  const wakePreview = `<button id="wakePlanPreview" type="button" class="tool dark-tool" data-icon="refresh">${t("wakeAndPreview")}</button>`;
+  const bindPlanRoutes = () => {
+    $("plan").querySelectorAll("[data-plan-route]").forEach((button) => {
+      button.onclick = () => createPlan(button.dataset.planRoute, baseRequest);
     });
-    planState.id = p.planId;
-    if (p.state === "building") {
-      $("plan").innerHTML = `<h2>${t("taskPreview")}</h2><p class="notice">${t("planBuilding")}</p><p><b>${fmt(p.workCount)}</b> ${t("selectedWorks")}</p>`;
-      showModalDialog(planDialog);
-      while (p.state === "building") {
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        p = await api(`/api/plans/${planState.id}`);
-      }
-      if (p.state === "error") throw new Error(p.error || "plan build failed");
-    }
+    if ($("wakePlanPreview")) $("wakePlanPreview").onclick = () => createPlan(routingMode, baseRequest, { wake: true });
+  };
+  $("plan").innerHTML = `<h2>${t("taskPreview")}</h2><p class="notice" role="status">${t("planBuilding")}</p><p><b>${fmt(request.animeIds.length)}</b> ${t("selectedWorks")}</p>`;
+  showModalDialog(planDialog);
+  try {
+    const p = await requestPlan(request);
+    if (!active()) return;
     const subscriptionOnly = (p.aniRssJobs || []).length > 0 && !(p.jobs || []).length,
       planTitleKey = subscriptionOnly ? "subscriptionPlan" : (p.aniRssJobs || []).length ? "mixedPlan" : "plan",
       assessments = (p.assessments || [])
@@ -6591,62 +7536,104 @@ async function createPlan(routingMode = "default", originalRequest = null) {
                   `<li><b>${esc(t(file.action))}</b> · ${esc(file.finalPath || file.oldPath)}${file.warning ? `<small>${esc(t(file.warning))}${file.warningDetail ? ` · ${esc(file.warningDetail)}` : ""}</small>` : ""}</li>`,
               )
               .join("");
-          return `<section class="plan-assessment ${assessment.hasWarnings ? "warning" : ""}"><header><b>${esc(assessment.resourceGroup)}</b><span>${fmt(assessment.downloadBytes)} bytes</span></header><div class="plan-actions">${actions}</div>${warnings ? `<details><summary>${t("planWarnings")}</summary><ul class="list">${warnings}</ul></details>` : ""}</section>`;
+          return `<section class="plan-assessment ${assessment.hasWarnings ? "warning" : ""}"><header><b>${esc(assessment.resourceGroup)}</b><span>${storageSize(assessment.downloadBytes)}</span></header><div class="plan-actions">${actions}</div>${warnings ? `<details><summary>${t("planWarnings")}</summary><ul class="list">${warnings}</ul></details>` : ""}</section>`;
         })
         .join(""),
       jobs = (p.jobs || [])
         .map(
           (job) =>
-            `<div class="plan-job"><b>${esc(job.resourceGroup)}</b><code>${esc(job.savePath)}</code><small>${fmt(job.selectedBytes)} bytes · ${job.files.filter((file) => ["add_missing", "stage_replace"].includes(file.action)).length} ${t("files")}</small></div>`,
+            `<div class="plan-job"><b>${esc(job.resourceGroup)}</b><code>${esc(job.savePath)}</code><small>${storageSize(job.selectedBytes)} · ${job.files.filter((file) => ["add_missing", "add_coexisting", "stage_replace"].includes(file.action)).length} ${t("files")}</small>${job.policyReasons?.length ? `<small class="torrent-exclusion">${esc(job.policyReasons.map((eligibilityReason) => eligibilityReasonText({ eligibilityReason })).join(" · "))}</small>` : ""}</div>`,
         )
         .join(""),
       aniRssJobs = (p.aniRssJobs || [])
-        .map((job) => `<div class="plan-job"><b>Ani-RSS · ${esc(job.resourceGroup || t("other"))}</b><code>${esc(job.title)}</code><small>${fmt(job.selectedBytes || 0)} bytes</small></div>`)
+        .map((job) => `<div class="plan-job"><b>Ani-RSS · ${esc(job.resourceGroup || t("other"))}</b><code>${esc(job.title)}</code><small>${storageSize(job.selectedBytes)}</small></div>`)
         .join(""),
       skippedJobs = (p.skippedWorks || [])
-        .map((work) => `<div class="plan-job disabled"><b>${esc(preferred(work) || work.title_ja || `#${work.id}`)}</b><small>${t("torrentUnavailable")}</small></div>`)
+        .map((work) => `<div class="plan-job disabled"><b>${esc(preferred(work) || work.title_ja || `#${work.id}`)}</b><small>${t(work.reason === "local_library_sleeping" ? "librarySleeping" : "torrentUnavailable")}</small></div>`)
         .join(""),
-      routeButtons = `<div class="plan-route-actions"><button type="button" class="tool ${routingMode === "ani-rss" ? "active" : ""}" data-plan-route="ani-rss" data-icon="subscribe">${t("planUseAniRss")}</button><button type="button" class="tool ${routingMode === "torrent" ? "active" : ""}" data-plan-route="torrent" data-icon="download">${t("planUseTorrent")}</button><button type="button" class="tool ${routingMode === "default" ? "active" : ""}" data-plan-route="default" data-icon="refresh">${t("planRestoreDefault")}</button></div>`,
-      stoppedNotice = ((p.aniRssJobs || []).length ? "" : `<p class="notice">${t("planStopped")}</p>`)
+      stoppedNotice = (p.jobs?.length ? `<p class="notice">${t("planStopped")}</p>` : "")
+        + (p.skippedWorks?.some((work) => work.reason === "local_library_sleeping") ? `<div class="resource-feedback notice"><p>${t("planLibrarySleeping")}</p>${wakePreview}</div>` : "")
         + ([...(p.jobs || []), ...(p.aniRssJobs || [])].some((job) => job.policyOverride)
-          ? `<p class="notice">${t("forcePolicyNotice")}</p>` : ""),
+          ? `<p class="notice warning">${t("forcePolicyNotice")}</p>` : ""),
       submitButton = capabilities.submissionEnabled
         ? `<button id="submitStoppedPlan" data-i18n="${subscriptionOnly ? "enableSubscription" : "submitStopped"}" data-icon="${subscriptionOnly ? "subscribe" : "download"}" class="primary" ${p.taskCount ? "" : "disabled"}>${t(subscriptionOnly ? "enableSubscription" : "submitStopped")}</button>`
         : `<p class="muted">${t("submissionDisabled")}</p>`;
     $("plan").innerHTML =
-      `<h2 data-i18n="${planTitleKey}">${t(planTitleKey)}</h2>${stoppedNotice}<div class="plan-summary-row"><p><b>${p.taskCount}</b> ${t("tasks")} · ${fmt(p.totalBytes)} bytes</p>${routeButtons}</div>${p.taskCount ? "" : `<p class="notice safe">${t("planNoDownload")}</p>`}${assessments}${jobs}${aniRssJobs}${skippedJobs}${submitButton}`;
-    $("plan").querySelectorAll("[data-plan-route]").forEach((button) => {
-      button.onclick = () => createPlan(button.dataset.planRoute, baseRequest);
-    });
-    if ($("submitStoppedPlan") && p.taskCount)
-      $("submitStoppedPlan").onclick = async () => {
-        const button = $("submitStoppedPlan");
+      `<h2 data-i18n="${planTitleKey}">${t(planTitleKey)}</h2>${stoppedNotice}<div class="plan-summary-row"><p><b>${p.taskCount}</b> ${t("tasks")} · ${storageSize(p.totalBytes)}</p>${routeButtons}</div>${p.taskCount ? "" : `<p class="notice safe">${t("planNoDownload")}</p>`}${assessments}${jobs}${aniRssJobs}${skippedJobs}<div class="plan-submit-actions">${submitButton}<div class="resource-feedback"><p id="planSubmitStatus" class="resource-status muted" role="status"></p><button id="planSubmitNext" type="button" class="tool dark-tool" data-icon="refresh" hidden></button></div></div><div id="batchDownloadTasks" class="download-tasks" hidden></div>`;
+    bindPlanRoutes();
+    if ($("submitStoppedPlan") && p.taskCount) {
+      const button = $("submitStoppedPlan"), status = $("planSubmitStatus"), next = $("planSubmitNext"),
+        routes = $("plan").querySelectorAll("[data-plan-route], #wakePlanPreview"),
+        torrentIds = new Set((p.jobs || []).flatMap((job) => job.animeIds || [])),
+        plannedIds = new Set([
+          ...torrentIds,
+          ...(p.aniRssJobs || []).map((job) => job.requestedAnimeId ?? job.animeId),
+        ]),
+        snapshot = new Map(baseRequest.animeIds.filter((id) => plannedIds.has(id))
+          .map((id) => [id, planSelectionValue(id, baseRequest)]));
+      let accepted = false;
+      const submitBatch = async (wakeLibrary) => {
+        if ([...snapshot].some(([id, value]) => !selected.has(id) || resourceWorkBusy(id) || planSelectionValue(id) !== value)) {
+          await createPlan(routingMode, baseRequest, { wake: wakeLibrary });
+          return;
+        }
+        for (const id of snapshot.keys()) submittingResourceWorks.add(id);
+        updateSelection();
         button.disabled = true;
+        next.hidden = true;
+        routes.forEach((route) => { route.disabled = true; });
+        status.textContent = "";
         button.dataset.i18n = "submitting";
         button.textContent = t("submitting");
         try {
-          await api(`/api/plans/${planState.id}/submit`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ confirmStopped: true }),
-          });
+          if (!accepted) {
+            await submitDownloadPlan(p.planId, wakeLibrary);
+            accepted = true;
+          }
+          status.textContent = t("submitAccepted");
+          const result = await waitForTorrentSubmission(p.planId);
+          if (!result) {
+            button.textContent = t("submitting");
+            status.textContent = t("submissionPending");
+            showActionOption(next, "checkSubmission", () => submitBatch(wakeLibrary));
+            return;
+          }
+          if (result.state !== "submitted") throw submissionResultError(result);
+          confirmPlanSelections(snapshot);
+          if (torrentIds.size) refreshDetailDownloadTasks(torrentIds);
           button.dataset.i18n = "submitted";
           button.textContent = t("submitted");
-          button.insertAdjacentHTML("beforebegin", `<p class="notice safe">${t("submitAccepted")}</p>`);
-          if ((p.aniRssJobs || []).length && ["recent_episode", "random"].includes(sort)) {
-            page = 0;
-            search({ background: true }).catch(() => {});
-          }
+          status.textContent = t(p.jobs?.length ? "torrentStoppedReady" : "submitted");
+          if (active() && p.jobs?.length) mountDownloadTasks($("batchDownloadTasks"), p.jobs.map((item) => ({
+            infoHash: item.infoHash, title: item.savePath.split(/[\\/]/).filter(Boolean).at(-1) || item.resourceGroup,
+            state: "stopped",
+          })), { batch: true, active });
+          if ((p.aniRssJobs || []).length && ["recent_episode", "random"].includes(sort)) page = 0;
+          search({ background: true }).catch(() => {});
         } catch (error) {
-          button.disabled = false;
+          button.disabled = accepted;
+          routes.forEach((route) => { route.disabled = false; });
           button.dataset.i18n = subscriptionOnly ? "enableSubscription" : "submitStopped";
           button.textContent = t(button.dataset.i18n);
-          alert(`${t("queryFailed")}: ${friendlyPlanError(error)}`);
+          status.textContent = friendlyPlanError(error);
+          if (isLibrarySleeping(error))
+            showActionOption(next, accepted ? "wakeAndPreview" : "wakeAndSubmit", () => accepted
+              ? createPlan(routingMode, baseRequest, { wake: true }) : submitBatch(true));
+          else if (accepted) showActionOption(next, "retryAction", () => createPlan(routingMode, baseRequest));
+        } finally {
+          for (const id of snapshot.keys()) submittingResourceWorks.delete(id);
+          updateSelection();
+          if (detailDialog.open) updateDetailResourceAction(Number($("detail").dataset.animeId));
         }
       };
-    if (!planDialog.open) showModalDialog(planDialog);
+      button.onclick = () => submitBatch(wake);
+    }
   } catch (e) {
-    alert(`${t("queryFailed")}: ${friendlyPlanError(e)}`);
+    if (!active()) return;
+    const message = friendlyPlanError(e);
+    const sleeping = isLibrarySleeping(e);
+    $("plan").innerHTML = `<h2>${t("taskPreview")}</h2><p class="notice ${sleeping ? "" : "warning"}" role="status">${esc(message)}</p>${sleeping ? `<div class="resource-feedback"><p class="muted">${t("planLibrarySleeping")}</p>${wakePreview}</div>` : ""}${routeButtons}`;
+    bindPlanRoutes();
   }
 }
 
@@ -7042,7 +8029,7 @@ function openSettings() {
   $("librarySleepEnabled").checked = librarySleep.enabled === true;
   $("librarySleepStart").value = librarySleep.start || "00:00";
   $("librarySleepEnd").value = librarySleep.end || "08:00";
-  $('librarySleepClock').textContent = capabilities.librarySleepClock || '';
+  $('librarySleepClock').textContent = [capabilities.librarySleepClock, capabilities.librarySleepPending ? t('librarySleepPending') : ''].filter(Boolean).join(' · ');
   const sleepFields = () => { $('librarySleepStart').disabled = $('librarySleepEnd').disabled = !$('librarySleepEnabled').checked; };
   $('librarySleepEnabled').onchange = sleepFields;
   sleepFields();
@@ -7328,30 +8315,179 @@ async function importArchive(file) {
   }
 }
 let layoutPreviewGeneration = 0;
+let migrationRows = [], migrationPlan = null, migrationBusy = false, migrationBrowserState = null, migrationBrowserMode = "source", migrationBrowserGeneration = 0;
+let migrationWorkGeneration = 0, migrationWorkTimer, migrationSeparator = "/", migrationSourceIsDirectory = true, migrationAutoName = "", migrationWorkItems = [];
+function migrationControls() {
+  const picks = migrationRows.filter((row) => row.selected);
+  $("migrationPrepare").disabled = migrationBusy || !picks.length;
+  const history = Boolean($("layoutPreviewResults").dataset.history);
+  $("migrationPrepare").hidden = Boolean(migrationPlan) || history;
+  $("migrationCopy").closest("label").hidden = Boolean(migrationPlan) || history;
+  $("layoutPreviewExport").hidden = migrationBusy || (!migrationPlan && !migrationRows.length) || history;
+  $("migrationExecute").hidden = !migrationPlan || !["preview", "interrupted", "failed"].includes(migrationPlan.state);
+  $("migrationExecute").disabled = migrationBusy || Boolean(migrationPlan?.conflicts);
+  $("migrationExecute").textContent = t(migrationPlan?.state === "preview" ? "migrationExecute" : "migrationResume");
+  $("migrationRollback").hidden = !migrationPlan?.canRollback;
+  $("migrationRollback").disabled = migrationBusy;
+  ["migrationManual", "migrationRecent", "migrationAdd", "migrationCopy", "migrationBack", "migrationBrowseSource", "migrationBrowseTarget"].forEach((id) => { $(id).disabled = migrationBusy; });
+  $("migrationBack").hidden = !migrationPlan && !$("layoutPreviewResults").dataset.history;
+}
+function renderMigrationRows() {
+  delete $("layoutPreviewResults").dataset.history;
+  $("layoutPreviewResults").innerHTML = migrationRows.length ? `<table class="data-table"><thead><tr><th></th><th>${esc(t("layoutPreviewCurrent"))}</th><th>${esc(t("layoutPreviewProposed"))}</th><th>${esc(t("layoutPreviewReason"))}</th></tr></thead><tbody>${migrationRows.map((row,index) => `<tr><td><input type="checkbox" data-migration-pick="${index}" aria-label="${esc(row.title || row.current)}" ${row.selected ? "checked" : ""} ${!row.proposed ? "disabled" : ""}></td><td>${esc(row.current)}</td><td>${esc(row.proposed || "—")}</td><td>${esc(t(({supplement:"layoutPreviewSupplement",series_grouping:"layoutPreviewSeries",owner_review:"layoutPreviewOwner",manual:"migrationManualReason"})[row.reason] || "layoutPreviewName"))}${row.conflict ? `<br><small class="muted">${esc(t("layoutPreviewConflict"))}</small>` : ""}</td></tr>`).join("")}</tbody></table>` : "";
+  $("layoutPreviewResults").onchange = (event) => {
+    if (event.target.matches("[data-migration-pick]")) { migrationRows[Number(event.target.dataset.migrationPick)].selected = event.target.checked; migrationControls(); }
+  };
+  migrationControls();
+}
+function renderMigrationPlan(plan) {
+  migrationPlan = plan;
+  $("migrationEditor").hidden = true;
+  const files = plan.files || [];
+  $("layoutPreviewResults").innerHTML = `<p>${esc(interpolate(t("migrationSummary"),plan))}</p>${plan.managedCount ? `<p class="muted">${esc(t("migrationManaged"))}</p>` : ""}<table class="data-table"><thead><tr><th></th><th>${esc(t("layoutPreviewCurrent"))}</th><th>${esc(t("layoutPreviewProposed"))}</th></tr></thead><tbody>${files.map((row) => `<tr><td class="migration-plan-state ${row.state === "conflict" ? "error" : "muted"}">${esc(t(row.state === "keep" ? "migrationKeep" : row.state === "conflict" ? "migrationConflict" : "migrationReady"))}</td><td>${esc(row.source)}</td><td>${esc(row.target)}</td></tr>`).join("")}</tbody></table>`;
+  $("layoutPreviewStatus").textContent = plan.managedWarning ? t("migrationProviderWarning") : plan.state === "complete" ? t("migrationComplete") : plan.state === "reverted" ? t("migrationReverted") : plan.error ? localizedError(plan.error) : t("migrationSelect");
+  if (plan.truncated) { const note=document.createElement('p'); note.className='muted'; note.textContent=t('migrationTruncated'); $("layoutPreviewResults").prepend(note); }
+  migrationControls();
+}
+async function pollMigration(generation) {
+  while (generation === layoutPreviewGeneration && $("layoutPreviewDialog").open) {
+    const result = await api("/api/library/migration");
+    if (generation !== layoutPreviewGeneration || !$("layoutPreviewDialog").open) return;
+    if (result.state === "failed") {
+      if (migrationPlan) { const plan = await api(`/api/library/migration?planId=${encodeURIComponent(migrationPlan.planId)}`); renderMigrationPlan(plan); }
+      throw new Error(localizedError(result.error));
+    }
+    if (result.state === "complete") { renderMigrationPlan(result.plan); return; }
+    $("layoutPreviewStatus").textContent = result.phase === "provider_check" ? t("migrationProviderChecking") : result.phase === "provider_sync" ? t("migrationProviderSyncing") : result.total == null ? t("maintenanceRunning") : interpolate(t("migrationProgress"),result);
+    await new Promise((resolve) => setTimeout(resolve,1500));
+  }
+}
+async function runMigration(action) {
+  if (migrationBusy) return;
+  if (["execute","rollback"].includes(action) && (!migrationPlan || !confirm(action === "execute" ? interpolate(t("migrationConfirm"),migrationPlan) : t("migrationUndoConfirm")))) return;
+  const generation = ++layoutPreviewGeneration;
+  migrationBusy = true; migrationControls();
+  $("layoutPreviewStatus").textContent = t("maintenanceRunning");
+  try {
+    const request = action === "prepare" ? { action, mappings:migrationRows.filter((row) => row.selected).map((row) => ({ source:row.current, target:row.proposed, bgmId:row.bgmId, operation:$("migrationCopy").checked ? "copy" : "move" })) } : { action, planId:migrationPlan.planId, digest:migrationPlan.digest };
+    await api("/api/library/migration",{ method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(request) });
+    await pollMigration(generation);
+  } catch (error) { if (generation === layoutPreviewGeneration) $("layoutPreviewStatus").textContent = error.message; }
+  finally { migrationBusy = false; migrationControls(); }
+}
 $("previewLibraryLayout").onclick = async () => {
   const generation = ++layoutPreviewGeneration;
+  migrationRows = []; migrationPlan = null; $("migrationEditor").hidden = true;
+  delete $("layoutPreviewResults").dataset.history;
   $("layoutPreviewStatus").textContent = t("radarLoading");
   $("layoutPreviewResults").replaceChildren(); $("layoutPreviewExport").hidden = true;
   showModalDialog($("layoutPreviewDialog"));
+  migrationBusy = true; migrationControls();
   try {
+    const active = await api("/api/library/migration");
+    if (generation !== layoutPreviewGeneration || !$("layoutPreviewDialog").open) return;
+    if (active.state === "running") { await pollMigration(generation); return; }
     await api("/api/library/layout-preview", { method: "POST" });
     while (generation === layoutPreviewGeneration && $("layoutPreviewDialog").open) {
       const result = await api("/api/library/layout-preview");
+      if (generation !== layoutPreviewGeneration || !$("layoutPreviewDialog").open) return;
       if (result.state === "failed") throw new Error(localizedError(result.error));
       if (result.state === "complete") {
         $("layoutPreviewStatus").textContent = interpolate(t("layoutPreviewDone"), result);
-        $("layoutPreviewResults").innerHTML = result.items.length ? `<table class="data-table"><thead><tr><th>${esc(t("layoutPreviewCurrent"))}</th><th>${esc(t("layoutPreviewProposed"))}</th><th>${esc(t("layoutPreviewReason"))}</th></tr></thead><tbody>${result.items.slice(0, 200).map((item) => `<tr><td>${esc(item.current)}</td><td>${esc(item.proposed || "—")}</td><td>${esc(t(item.reason === "supplement" ? "layoutPreviewSupplement" : item.reason === "owner_review" ? "layoutPreviewOwner" : "layoutPreviewName"))}${item.conflict ? `<br><span class="error">${esc(t("layoutPreviewConflict"))}</span>` : ""}</td></tr>`).join("")}</tbody></table>` : "";
-        $("layoutPreviewExport").hidden = false;
-        $("layoutPreviewExport").onclick = () => {
-          const url = URL.createObjectURL(new Blob([JSON.stringify(result, null, 2)], { type: "application/json" }));
-          const anchor = document.createElement("a"); anchor.href = url; anchor.download = "AnimeMachine-folder-preview.json";
-          anchor.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-        };
+        migrationRows = result.items.map((row) => ({...row,selected:false})); renderMigrationRows();
         break;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 1500));
     }
   } catch (error) { if (generation === layoutPreviewGeneration) $("layoutPreviewStatus").textContent = error.message; }
+  finally { migrationBusy = false; migrationControls(); }
+};
+$("migrationPrepare").onclick = () => runMigration("prepare");
+$("migrationExecute").onclick = () => runMigration("execute");
+$("migrationRollback").onclick = () => runMigration("rollback");
+$("migrationBack").onclick = () => { migrationPlan = null; renderMigrationRows(); $("layoutPreviewStatus").textContent = t("migrationSelect"); };
+$("migrationManual").onclick = () => { if (migrationPlan || $("layoutPreviewResults").dataset.history) { migrationPlan=null; renderMigrationRows(); } $("migrationEditor").hidden = !$("migrationEditor").hidden; };
+$("layoutPreviewExport").onclick = async () => {
+  $("layoutPreviewExport").disabled=true;
+  try {
+    const value=migrationPlan ? await api(`/api/library/migration?planId=${encodeURIComponent(migrationPlan.planId)}&export=1`) : {items:migrationRows};
+    const url=URL.createObjectURL(new Blob([JSON.stringify(value,null,2)],{type:"application/json"}));
+    const anchor=document.createElement("a"); anchor.href=url; anchor.download="AnimeMachine-folder-preview.json"; anchor.click(); setTimeout(() => URL.revokeObjectURL(url),1000);
+  } catch (error) { $("layoutPreviewStatus").textContent=error.message; }
+  finally { $("layoutPreviewExport").disabled=false; }
+};
+$("migrationRecent").onclick = async () => {
+  if (migrationBusy) return;
+  const generation = ++layoutPreviewGeneration;
+  migrationBusy = true; migrationControls();
+  try {
+    const result = await api("/api/library/migration?history=1");
+    if (generation !== layoutPreviewGeneration || !$("layoutPreviewDialog").open) return;
+    migrationPlan = null; $("migrationEditor").hidden = true;
+    $("layoutPreviewResults").dataset.history = "1";
+    $("layoutPreviewResults").innerHTML = result.items.map((plan,index) => `<p><button type="button" class="tool dark-tool" data-migration-history="${index}">${esc(plan.scopes[0]?.source || "")} → ${esc(plan.scopes[0]?.target || "")}</button> <small>${esc(interpolate(t("migrationSummary"),plan))}</small></p>`).join("");
+    $("layoutPreviewStatus").textContent = result.items.length ? "" : t("migrationEmpty");
+    $("layoutPreviewResults").onclick = (event) => { const button=event.target.closest("[data-migration-history]"); if (button) renderMigrationPlan(result.items[Number(button.dataset.migrationHistory)]); };
+  } catch (error) { $("layoutPreviewStatus").textContent = error.message; }
+  finally { migrationBusy = false; migrationControls(); }
+};
+async function browseMigration(path = "",more = false) {
+  const generation = ++migrationBrowserGeneration;
+  $("migrationBrowser").hidden = false; $("migrationBrowserMore").disabled = true; $("migrationBrowserChoose").disabled = true;
+  try {
+    const result = await api(`/api/library/migration?${new URLSearchParams({ browse:"1",path,offset:String(more ? migrationBrowserState.items.length : 0) })}`);
+    if (generation !== migrationBrowserGeneration || !$("layoutPreviewDialog").open) return;
+    result.items = (more ? migrationBrowserState.items : []).concat(result.items);
+    migrationBrowserState = result; migrationSeparator = result.separator;
+    $("migrationBrowserPath").textContent = result.path;
+    $("migrationBrowserUp").disabled = !result.parent;
+    $("migrationBrowserChoose").disabled = migrationBrowserMode === "source" && !result.parent;
+    $("migrationBrowserEntries").innerHTML = result.items.filter((row) => migrationBrowserMode === "source" || row.directory).map((row) => `<button type="button" class="text-button" data-migration-path="${esc(row.path)}" data-directory="${row.directory ? "1" : "0"}">${row.directory ? "▸ " : ""}${esc(row.name)}</button>`).join("");
+    $("migrationBrowserMore").hidden = !result.hasMore;
+  } catch (error) { if (generation === migrationBrowserGeneration) $("layoutPreviewStatus").textContent = error.message; }
+  finally { if (generation === migrationBrowserGeneration) $("migrationBrowserMore").disabled = false; }
+}
+function chooseMigrationPath(path,isDirectory = true) { $(migrationBrowserMode === "source" ? "migrationSource" : "migrationTarget").value = path; if (migrationBrowserMode === "source") migrationSourceIsDirectory=isDirectory; $("migrationBrowser").hidden = true; }
+$("migrationBrowseSource").onclick = () => { migrationBrowserMode = "source"; browseMigration(); };
+$("migrationBrowseTarget").onclick = () => { migrationBrowserMode = "target"; browseMigration(); };
+$("migrationBrowserUp").onclick = () => { if (migrationBrowserState?.parent) browseMigration(migrationBrowserState.parent); };
+$("migrationBrowserChoose").onclick = () => { if (migrationBrowserState) chooseMigrationPath(migrationBrowserState.path); };
+$("migrationBrowserMore").onclick = () => browseMigration(migrationBrowserState.path,true);
+$("migrationBrowserEntries").onclick = (event) => { const button = event.target.closest("[data-migration-path]"); if (button) { if (button.dataset.directory === "1") browseMigration(button.dataset.migrationPath); else chooseMigrationPath(button.dataset.migrationPath,false); } };
+$("migrationAdd").onclick = () => {
+  const source=$("migrationSource").value, destination=$("migrationTarget").value, name=$("migrationNewName").value.trim();
+  if (!source || !destination || !$("migrationWork").value || (name && (/[\\/\x00-\x1f]/.test(name) || [".",".."].includes(name)))) { $("layoutPreviewStatus").textContent=t("migrationInvalid"); return; }
+  let proposed=destination.replace(/[\\/]$/,"")+(name ? migrationSeparator+name : "");
+  if (!migrationSourceIsDirectory) proposed+=migrationSeparator+source.split(migrationSeparator).at(-1);
+  migrationPlan=null;
+  migrationRows.push({current:source,proposed,bgmId:Number($("migrationWork").value),reason:"manual",selected:true});
+  renderMigrationRows(); $("layoutPreviewStatus").textContent=t("migrationSelect");
+};
+$("migrationWorkQuery").oninput = () => {
+  const generation = ++migrationWorkGeneration; clearTimeout(migrationWorkTimer); migrationWorkItems=[]; $("migrationWork").replaceChildren();
+  migrationWorkTimer = setTimeout(async () => {
+    const text=$("migrationWorkQuery").value.trim(); if (!text) return;
+    try {
+      const data=await api(`/api/anime?${new URLSearchParams({ q:text,limit:"30",language })}`);
+      if (generation !== migrationWorkGeneration || !$("layoutPreviewDialog").open) return;
+      migrationWorkItems=data.items; renderMigrationWorkChoices();
+    } catch (error) { if (generation === migrationWorkGeneration) $("layoutPreviewStatus").textContent=error.message; }
+  },260);
+};
+function renderMigrationWorkChoices() {
+  const selected=$("migrationWork").value;
+  $("migrationWork").innerHTML=`<option value="">${esc(t("mediaWorkChoice"))}</option>`+migrationWorkItems.map((work) => `<option value="${esc(work.bgm_id)}">${esc(preferred(work))} · ${esc(localMonth(work.start_month))} · ${esc(label("media",work.media_code))}</option>`).join("");
+  if (migrationWorkItems.some((work) => String(work.bgm_id) === selected)) $("migrationWork").value=selected;
+}
+$("migrationWork").onchange = async () => {
+  const identity=$("migrationWork").value;
+  if (!identity) return;
+  try {
+    const result=await api(`/api/library/migration?suggest=${encodeURIComponent(identity)}`);
+    if ($("migrationWork").value !== identity || !$("layoutPreviewDialog").open) return;
+    if (!$("migrationNewName").value || $("migrationNewName").value === migrationAutoName) $("migrationNewName").value=result.name;
+    migrationAutoName=result.name;
+  } catch (error) { $("layoutPreviewStatus").textContent=error.message; }
 };
 const maintenanceTasks = new Set();
 async function verifyWorkLibrary(button, animeId, generation) {
@@ -7483,8 +8619,11 @@ function logMessage(message) {
     ani_rss_sync_complete: ["Ani-RSS 状态已同步", "Ani-RSS state synchronized", "Ani-RSS の状態を同期しました"],
     ani_rss_sync_failed: ["Ani-RSS 同步未完成", "Ani-RSS synchronization failed", "Ani-RSS を同期できませんでした"],
     ani_rss_resource_refresh_complete: ["资源检索已完成", "Resource search completed", "リソース検索が完了しました"],
+    ani_rss_resource_refresh_partial: ["部分资源检索未完成，将自动重试", "Some resource searches did not finish; retrying automatically", "一部のリソース検索が未完了です。自動で再試行します"],
     ani_rss_resource_refresh_failed: ["资源检索未完成", "Resource search did not complete", "リソース検索を完了できませんでした"],
+    ani_rss_resource_refresh_recovered: ["Ani-RSS 后台资源检索已恢复", "Ani-RSS background search recovered", "Ani-RSS のバックグラウンド検索が復旧しました"],
     torrent_search_complete: ["Torrent 检索已完成", "Torrent search completed", "Torrent 検索が完了しました"],
+    download_submission_failed: ["下载提交未完成", "Download submission incomplete", "ダウンロード登録が未完了"],
     torrent_search_failed: ["Torrent 检索未完成", "Torrent search did not complete", "Torrent 検索を完了できませんでした"],
     qbt_state_refresh_failed: ["下载器状态暂不可用", "Downloader status is unavailable", "ダウンローダーの状態を取得できません"],
     seasonal_covers_prepared: ["当季封面已就绪", "Seasonal covers are ready", "今期のカバーを準備しました"],
@@ -7569,6 +8708,7 @@ async function persistUi() {
     pageSize: pageSize === "all" ? "all" : +pageSize,
     sort: configuredSort,
     sortDirection: direction,
+    radarLongEnabled,
   };
   try {
     localStorage.setItem(uiStorageKey(), JSON.stringify(preferences));
@@ -7590,6 +8730,7 @@ function storedUi() {
     if (["recent_episode", "random", "title", "date", "studio", "type"].includes(saved.sort)) clean.sort = saved.sort;
     if (["asc", "desc"].includes(saved.sortDirection)) clean.sortDirection = saved.sortDirection;
     if (typeof saved.imagesEnabled === "boolean") clean.imagesEnabled = saved.imagesEnabled;
+    if (typeof saved.radarLongEnabled === "boolean") clean.radarLongEnabled = saved.radarLongEnabled;
     return clean;
   } catch (_) {
     return {};
@@ -7724,7 +8865,7 @@ function renderImagePreload(payload) {
   $("imagePreloadStages").innerHTML = ["recent", "history", "retry"].map((name) => {
     const stage = stages[name] || {}, done = Number(stage.done || 0), total = Number(stage.total || 0), failed = Number(stage.failed || 0);
     const percent = total > 0 ? Math.min(100, Math.round(done * 100 / total)) : (payload?.state === "warm" ? 100 : 0);
-    return `<div class="preload-stage"><b>${esc(labels[name])}</b><progress max="100" value="${percent}"></progress><span>${fmt(done)}/${fmt(total)}${failed ? ` · ${t("failed")} ${fmt(failed)}` : ""}</span></div>`;
+    return `<div class="preload-stage"><b>${esc(labels[name])}</b><progress aria-label="${esc(labels[name])}" max="100" value="${percent}"></progress><div class="preload-count"><span>${total ? `${fmt(done)} / ${fmt(total)}` : "—"}</span>${failed ? `<small>${esc(interpolate(t("preloadFailureCount"), { count: fmt(failed) }))}</small>` : ""}</div></div>`;
   }).join("");
   const remaining = Number(payload?.estimatedRemaining || 0), current = payload?.current || {},
     eta = payload?.estimatedSeconds, rate = Number(payload?.throughputItemsPerSecond || 0), budget = payload?.resourceBudget || {};
@@ -7758,7 +8899,7 @@ function renderPlaybackDiagnostics(payload) {
 function systemHealthLabels() {
   return {
     names: { network: t("healthNetwork"), aniRss: t("healthAniRss"), qbittorrent: t("healthQbittorrent"), storage: t("healthStorage"), imagePreload: t("healthImagePreload"), playback: t("healthPlayback") },
-    details: { ready: t("healthReady"), sleeping: t("librarySleeping"), unknown: t("healthUnknown"), degraded: t("healthDegraded"), unavailable: t("healthUnavailable"), not_configured: t("healthNotConfigured"), disabled: t("healthDisabled"), manual: t("healthManual"), warming: t("healthWarming"), warm: t("healthWarm"), failed: t("healthFailed") },
+    details: { ready: t("healthReady"), sleeping: t("librarySleeping"), unknown: t("healthUnknown"), checking_routes: t("healthCheckingRoutes"), degraded: t("healthDegraded"), unavailable: t("healthUnavailable"), not_configured: t("healthNotConfigured"), disabled: t("healthDisabled"), manual: t("healthManual"), warming: t("healthWarming"), warm: t("healthWarm"), failed: t("healthFailed") },
   };
 }
 const connectionPathKeys = {
@@ -7829,17 +8970,17 @@ function renderSystemHealth(payload) {
   $("systemHealthSummary").className = `system-health-summary ${warning ? "warning" : "normal"}`;
   $("systemHealthSummary").textContent = t(warning ? "healthOverallWarning" : "healthOverallNormal");
   $("systemHealthItems").innerHTML = (payload?.items || []).map((item) => {
-    const isWarning = item.status === "warning";
-    return `<div class="system-health-item ${isWarning ? "warning" : "normal"}"><span class="health-dot" aria-hidden="true"></span><span><b>${esc(names[item.id] || item.id)}</b><small>${esc(details[item.detail] || item.detail || "")}</small></span><strong>${esc(t(isWarning ? "healthWarning" : "healthNormal"))}</strong></div>`;
+    const status = ["warning", "normal"].includes(item.status) ? item.status : "info";
+    return `<div class="system-health-item ${status}"><span class="health-dot" aria-hidden="true"></span><span><b>${esc(names[item.id] || item.id)}</b><small>${esc(details[item.detail] || item.detail || "")}</small></span><strong>${esc(t({warning:"healthWarning",normal:"healthNormal",info:"healthInfo"}[status]))}</strong></div>`;
   }).join("");
 }
 function renderSystemHealthDiagnostics(payload) {
   if (!$("systemHealthDiagnostics")) return;
   const { names, details } = systemHealthLabels();
   $("systemHealthDiagnostics").innerHTML = (payload?.items || []).map((item) => {
-    const isWarning = item.status === "warning", extra = systemHealthExtra(item);
+    const status = ["warning", "normal"].includes(item.status) ? item.status : "info", extra = systemHealthExtra(item);
     const detail = [details[item.detail] || item.detail || "", extra].filter(Boolean).join(" · ");
-    return `<div class="system-health-item ${isWarning ? "warning" : "normal"}"><span class="health-dot" aria-hidden="true"></span><span><b>${esc(names[item.id] || item.id)}</b><small title="${esc(detail)}">${esc(detail)}</small></span><strong>${esc(t(isWarning ? "healthWarning" : "healthNormal"))}</strong></div>`;
+    return `<div class="system-health-item ${status}"><span class="health-dot" aria-hidden="true"></span><span><b>${esc(names[item.id] || item.id)}</b><small title="${esc(detail)}">${esc(detail)}</small></span><strong>${esc(t({warning:"healthWarning",normal:"healthNormal",info:"healthInfo"}[status]))}</strong></div>`;
   }).join("") || `<p class="muted">—</p>`;
 }
 async function loadSystemHealth() {
@@ -8020,6 +9161,7 @@ function ensureEraYearOption(year) {
 }
 // Radar filters are independent from the catalog's filters and selections.
 let radarSeason = 1, radarTimer, radarController, radarGeneration = 0;
+let radarLongEnabled = false;
 let radarQuarterKey = "", radarSubscribeGeneration = 0, radarRefreshPending = false;
 let radarSort = "", radarDirection = "asc";
 function updateRadarSortControls() {
@@ -8051,7 +9193,25 @@ function radarSeasons(now = new Date()) {
     return { year, season, ...seasonDateRange(year, season) };
   });
 }
+function radarViews() {
+  const seasons=radarSeasons();
+  return radarLongEnabled ? [...seasons,{...seasons[1],continuing:true}] : seasons;
+}
+function renderRadarLongToggle() {
+  const button = $("radarLongToggle"), label = button.querySelector("[data-i18n]");
+  button.setAttribute("aria-pressed", String(radarLongEnabled));
+  label.dataset.i18n = radarLongEnabled ? "radarLongDisable" : "radarLongEnable";
+  label.textContent = t(label.dataset.i18n);
+}
+$("radarLongToggle").onclick = async () => {
+  radarLongEnabled = !radarLongEnabled;
+  if (!radarLongEnabled && radarSeason === 3) radarSeason = 1;
+  renderRadarLongToggle();
+  await persistUi();
+  loadRadar({ preferCache: true });
+};
 function radarSeasonLabel(season) {
+  if (season.continuing) return t("radarContinuingTab");
   const key = "season" + season.season[0].toUpperCase() + season.season.slice(1);
   return `${season.year} · ${t(key).replace(/\s*[（(].*$/, "")}`;
 }
@@ -8060,7 +9220,7 @@ function updateRadarSeasonCount(button, season, count) {
   button.dataset.count = String(count);
   const countText = t("radarWorks").replace("{count}", fmt(count));
   button.querySelector(".radar-season-count").textContent = language === "en" ? ` (${countText})` : `（${countText.replace(/ /g, "")}）`;
-  button.setAttribute("aria-label", `${t(["radarPrevious", "radarCurrent", "radarNext"][Number(button.dataset.season)])} · ${radarSeasonLabel(season)} · ${countText}`);
+  button.setAttribute("aria-label", `${t(["radarPrevious", "radarCurrent", "radarNext","radarContinuing"][Number(button.dataset.season)])} · ${radarSeasonLabel(season)} · ${countText}`);
 }
 function renderRadarTable(markup) {
   const root = $("radarResults");
@@ -8111,7 +9271,7 @@ function updateRadarScan(scan, available) {
 function radarQuery(season) {
   return new URLSearchParams({ sort: radarSort || "recent_episode", direction: radarDirection,
     radar_grouped: radarSort ? "0" : "1", radar: "1", language, start_from: season.from,
-    start_to: season.to, limit: "all" });
+    start_to: season.to, limit: "all",continuing:season.continuing ? "1" : "" });
 }
 async function loadRadar({ preferCache = false } = {}) {
   if ($("radarResults").querySelector(".subscription-menu[open]")) {
@@ -8137,14 +9297,16 @@ async function loadRadar({ preferCache = false } = {}) {
   radarController?.abort();
   const controller = new AbortController(), generation = ++radarGeneration;
   radarController = controller;
-  const seasons = radarSeasons(), quarterKey = seasons[1].from;
+  const seasons = radarViews(), quarterKey = seasons[1].from;
+  if (radarSeason >= seasons.length) radarSeason = 1;
+  renderRadarLongToggle();
   radarQuarterKey = quarterKey;
   const previousCounts = seasons.map((item, index) => {
     const button = $(`radarTab${index}`);
     return button?.dataset.from === item.from && button.dataset.count !== undefined ? Number(button.dataset.count) : null;
   });
   const tabsMarkup = seasons.map((item, index) =>
-    `<button id="radarTab${index}" class="tab ${index === radarSeason ? "active" : ""}" role="tab" aria-controls="radarPanel" aria-selected="${index === radarSeason}" aria-label="${esc(t(["radarPrevious", "radarCurrent", "radarNext"][index]) + " · " + radarSeasonLabel(item))}" tabindex="${index === radarSeason ? 0 : -1}" data-season="${index}" data-from="${item.from}"><span>${esc(radarSeasonLabel(item))}</span><span class="radar-season-count"></span></button>`).join("");
+    `<button id="radarTab${index}" class="tab ${index === radarSeason ? "active" : ""}" role="tab" aria-controls="radarPanel" aria-selected="${index === radarSeason}" aria-label="${esc(t(["radarPrevious", "radarCurrent", "radarNext","radarContinuing"][index]) + " · " + radarSeasonLabel(item))}" tabindex="${index === radarSeason ? 0 : -1}" data-season="${index}" data-from="${item.from}"><span>${esc(radarSeasonLabel(item))}</span><span class="radar-season-count"></span></button>`).join("");
   if (renderedContents.get($("radarTabs")) !== tabsMarkup) {
     $("radarTabs").innerHTML = tabsMarkup;
     renderedContents.set($("radarTabs"), tabsMarkup);
@@ -8156,8 +9318,8 @@ async function loadRadar({ preferCache = false } = {}) {
     button.onkeydown = (event) => {
       if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
       event.preventDefault();
-      radarSeason = event.key === "Home" ? 0 : event.key === "End" ? 2 :
-        (radarSeason + (event.key === "ArrowRight" ? 1 : 2)) % 3;
+      radarSeason = event.key === "Home" ? 0 : event.key === "End" ? seasons.length-1 :
+        (radarSeason + (event.key === "ArrowRight" ? 1 : seasons.length-1)) % seasons.length;
       loadRadar({ preferCache: true }); $(`radarTab${radarSeason}`).focus();
     };
   });
@@ -8198,7 +9360,7 @@ async function loadRadar({ preferCache = false } = {}) {
           <td class="radar-progress" data-label="${esc(t("radarProgress"))}">${item.episode_progress?.current ?? "?"} / ${item.episode_progress?.total ?? "?"}</td>
           <td class="radar-watched" data-label="${esc(t("radarWatched"))}">${viewingButton(item.id, item.viewing, item.bgm_id, true)}</td>
           <td class="radar-subscription" data-label="${esc(t("radarSubscription"))}">${subscription}</td><td class="radar-updated" data-label="${esc(t("radarUpdated"))}">${stamp && Number.isFinite(stamp.getTime()) ? esc(stamp.toLocaleString(language)) : ""}</td></tr>`;
-      }).join("")}</tbody></table>` : `<p class="empty">${t("radarEmpty")}</p>`);
+      }).join("")}</tbody></table>` : `<p class="empty">${t(season.continuing ? "radarContinuingEmpty" : "radarEmpty")}</p>`);
     $("radarResults").querySelectorAll("[data-radar-sort]").forEach((button) => {
       button.onclick = () => {
         const column = button.dataset.radarSort;
@@ -8317,9 +9479,9 @@ async function startRadarSearch(synchronize = false) {
   $("radarSearchProgress").hidden = false;
   $("radarSearchProgress").removeAttribute("value");
   try {
-    const season = radarSeasons()[synchronize ? radarSeason : 1];
-    await api("/api/ani-rss/season-search", { method: "POST", body: JSON.stringify({ from: season.from, to: season.to, language, synchronize }) });
-    if (!synchronize) radarSeason = 1;
+    const season = radarViews()[synchronize || radarSeason===3 ? radarSeason : 1];
+    await api("/api/ani-rss/season-search", { method: "POST", body: JSON.stringify({ from: season.from, to: season.to, language, synchronize,continuing:season.continuing===true }) });
+    if (!synchronize && radarSeason!==3) radarSeason = 1;
     await loadRadar();
   } catch (error) {
     $("radarSearchStatus").textContent = `${t("failed")}: ${error.message}`;
@@ -8337,19 +9499,22 @@ $("radarSubscribeForm").onsubmit = async (event) => {
   const button = $("radarSubscribeSubmit"), resource = $("radarResource").value;
   if (button.disabled || !resource) return;
   const animeId = Number($("radarSubscribeForm").dataset.animeId);
+  if (resourceWorkBusy(animeId)) return;
+  const selection = new Map();
+  if (["", "ani-rss:" + resource].includes(planSelectionValue(animeId))) {
+    selection.set(animeId, planSelectionValue(animeId));
+  }
   const generation = radarSubscribeGeneration;
   radarSubmittingSubscriptions.add(animeId);
+  updateSelection();
   button.disabled = true;
   button.dataset.i18n = "radarSubmitting";
   button.textContent = t("radarSubmitting");
   $("radarSubscribeStatus").textContent = t("radarSubmittingHint");
   $("radarResource").disabled = true;
   try {
-    await api(`/api/ani-rss/resources/${encodeURIComponent(resource)}/subscribe`, {
-      method: "POST", timeoutMs: 240000,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ policyOverride: $("radarResource").selectedOptions[0]?.dataset.policyOverride === "true" }),
-    });
+    await subscribeAniRssResource(resource, $("radarResource").selectedOptions[0]?.dataset.policyOverride === "true");
+    confirmPlanSelections(selection);
     radarPendingSubscriptions.add(animeId);
     if (generation === radarSubscribeGeneration) {
       $("radarSubscribeStatus").textContent = t("radarSubscriptionDone");
@@ -8365,6 +9530,7 @@ $("radarSubscribeForm").onsubmit = async (event) => {
     $("radarSearchStatus").textContent = `${t("failed")}: ${error.message}`;
   } finally {
     radarSubmittingSubscriptions.delete(animeId);
+    updateSelection();
     if (generation === radarSubscribeGeneration) $("radarResource").disabled = false;
     if (generation === radarSubscribeGeneration) $("radarResource").onchange?.();
     loadRadar();
@@ -8798,7 +9964,7 @@ $("backupRestoreConfirm").onclick = async () => {
 
 let tasksTimer = null, tasksGeneration = 0;
 const taskNames = { images: "imagePreload", metadata: "repairMetadata", library: "auditLibrary", placeholders: "createPlaceholders",
-  archive: "updateArchive", preload: "imagePreload", season: "radarSearch", layout: "layoutPreview", torrentSearch: "searchPoolNow", aniRssSearch: "aniRssResources", classification: "catalogData" };
+  archive: "updateArchive", preload: "imagePreload", season: "radarSearch", layout: "layoutPreview", torrentSearch: "searchPoolNow", aniRssSearch: "aniRssResources", aniRssRefresh: "aniRssRefresh", classification: "catalogData" };
 async function loadTasks() {
   const generation = ++tasksGeneration;
   clearTimeout(tasksTimer);
@@ -8814,11 +9980,14 @@ async function loadTasks() {
         node.innerHTML = '<div class="background-task-heading"><strong></strong><span class="muted"></span></div><progress max="1"></progress><p class="muted"></p><button type="button" class="text-button" data-icon="refresh"></button>';
       }
       node.querySelector("strong").textContent = t(taskNames[task.kind] || "backgroundTasks") + (task.title ? ` · ${preferred(task.title)}` : "");
-      node.querySelector("span").textContent = t(({ running:"taskRunning", complete:"taskComplete", failed:"taskFailed", interrupted:"taskInterrupted", paused:"taskPaused" })[task.state] || "taskRunning");
+      node.querySelector("span").textContent = t(({ running:"taskRunning", complete:"taskComplete", partial:"taskPartial", failed:"taskFailed", interrupted:"taskInterrupted", paused:"taskPaused", retrying:"taskRetrying", recovered:"taskRecovered" })[task.state] || "taskRunning");
       const progress = node.querySelector("progress"); progress.hidden = !task.total;
       progress.max = Math.max(1, Number(task.total)); progress.value = Math.min(Number(task.done), progress.max);
       const taskError = task.error ? localizedError(task.error) : "";
-      node.querySelector("p").textContent = task.error ? (taskError !== task.error ? taskError : ["处理未完成，请查看设置中的日志并重试。", "This task did not finish. Check Logs in Settings, then retry.", "処理が完了していません。設定のログを確認してから再試行してください。"][li()]) : task.total ? `${task.done} / ${task.total}` : "";
+      node.querySelector("p").textContent = task.error ? (taskError !== task.error ? taskError : ["处理未完成，请查看设置中的日志并重试。", "This task did not finish. Check Logs in Settings, then retry.", "処理が完了していません。設定のログを確認してから再試行してください。"][li()]) : [task.total ? `${task.done} / ${task.total}` : "", task.failed ? interpolate(t("taskFailedCount"), {count:task.failed}) : ""].filter(Boolean).join(" · ");
+      if (task.state === "retrying") node.querySelector("p").textContent = [interpolate(t("taskFailedChecks"), { count: fmt(task.failed) }),
+        task.nextCheckAt ? interpolate(t("taskNextCheck"), { time: recordTime(task.nextCheckAt * 1000) }) : ""].filter(Boolean).join(" · ");
+      if (task.recoveredAt) node.querySelector("p").textContent = interpolate(t("taskRecoveredAt"), { time: recordTime(task.recoveredAt * 1000) });
       const retry = node.querySelector("button"); retry.hidden = !task.retryable; retry.textContent = t("taskRetry");
       retry.onclick = async () => {
         retry.disabled = true;
@@ -8828,7 +9997,8 @@ async function loadTasks() {
       };
       if (list.children[index] !== node) list.insertBefore(node, list.children[index] || null);
     }
-    $("tasksStatus").textContent = payload.items.length ? t("taskRetryHint") : t("tasksEmpty");
+    renderPlannedTasks(payload.planned || []);
+    $("tasksStatus").textContent = payload.planningUnavailable ? t("taskScheduleUnavailable") : payload.items.some((item) => item.retryable) ? t("taskRetryHint") : payload.planned?.length ? t("taskPlanned") : payload.items.length ? "" : t("tasksEmpty");
   } catch (error) {
     if (generation === tasksGeneration && $("tasksDialog").open) $("tasksStatus").textContent = error.message;
   } finally {
@@ -8844,6 +10014,7 @@ function updateCorrectionSelection() {
   $("mediaCorrectionSelection").textContent = t("mediaSelected").replace("{count}", selected.length);
   $("mediaCorrectionSave").disabled = correctionBusy || correctionLoading || !selected.length || !$("mediaCorrectionWork").value;
   $("mediaCorrectionUndo").disabled = correctionBusy || correctionLoading || !selected.length || selected.some((box) => !correctionRows[Number(box.dataset.mediaPick)].revision);
+  updateBatchControls();
 }
 async function loadCorrectionFiles(more = false) {
   const generation = ++correctionGeneration;
@@ -8861,9 +10032,11 @@ async function loadCorrectionFiles(more = false) {
     correctionRows = more ? correctionRows.concat(response.items) : response.items;
     const groups = new Map();
     correctionRows.forEach((row,index) => { const key = `${row.source_id}\n${row.directory}`; if (!groups.has(key)) groups.set(key,[]); groups.get(key).push({row,index}); });
-    $("mediaCorrectionFiles").innerHTML = [...groups.values()].map((files) => `<details class="media-correction-folder" ${groups.size === 1 ? "open" : ""}><summary title="${esc(files[0].row.directory)}">${esc(files[0].row.directory)} <span class="muted">(${files.length})</span></summary><div class="media-correction-table">${files.map(({row,index}) => `<div class="media-correction-file"><label class="check" title="${esc(row.absolute_path)}"><input type="checkbox" data-media-pick="${index}"><span>${esc(row.filename)}<small class="muted">${esc(row.bgm_id ? preferred(row) : t("mediaUnidentified"))}</small></span></label><input data-media-episode="${index}" type="number" min="0" max="100000" step="any" value="${row.episode_number == null ? "" : esc(row.episode_number)}" aria-label="${esc(t("mediaEpisode"))}" placeholder="—"></div>`).join("")}</div></details>`).join("");
+    $("mediaCorrectionFiles").innerHTML = [...groups.values()].map((files) => `<details class="media-correction-folder" ${groups.size === 1 ? "open" : ""}><summary title="${esc(files[0].row.directory)}">${esc(files[0].row.directory)} <span class="muted">(${files.length})</span><button type="button" class="text-button" data-i18n="batchEpisodes" data-batch-folder="${files[0].index}">${esc(t("batchEpisodes"))}</button></summary><div class="media-correction-table">${files.map(({row,index}) => `<div class="media-correction-file"><label class="check" title="${esc(row.absolute_path)}"><input type="checkbox" data-media-pick="${index}"><span>${esc(row.filename)}<small class="muted">${esc(row.bgm_id ? preferred(row) : t("mediaUnidentified"))}</small></span></label><input data-media-episode="${index}" type="number" min="0" max="100000" step="any" value="${row.episode_number == null ? "" : esc(row.episode_number)}" aria-label="${esc(t("mediaEpisode"))}" placeholder="—"></div>`).join("")}</div></details>`).join("");
+    $("mediaCorrectionFiles").onclick = (event) => { const button=event.target.closest('[data-batch-folder]'); if (button) {event.preventDefault();openCorrectionBatch(correctionRows[Number(button.dataset.batchFolder)]);} };
     $("mediaCorrectionStatus").textContent = correctionRows.length ? "" : t("mediaCorrectionEmpty");
-    $("mediaCorrectionMore").hidden = !response.hasMore;
+    $("mediaCorrectionMore").dataset.more = response.hasMore ? '1' : '0';
+    $("mediaCorrectionMore").hidden = !response.hasMore || !$('correctionBatch').hidden;
     if (more) $("mediaCorrectionFiles").querySelectorAll("[data-media-pick]").forEach((box) => {
       const index = Number(box.dataset.mediaPick), row = correctionRows[index], saved = previous.get(`${row.source_id}\n${row.absolute_path}`);
       if (saved) { box.checked = saved.checked; $("mediaCorrectionFiles").querySelector(`[data-media-episode="${index}"]`).value = saved.episode; if (saved.checked) box.closest("details").open = true; }
@@ -8907,6 +10080,209 @@ async function saveMediaCorrection(undo = false) {
   } catch (error) { $("mediaCorrectionStatus").textContent = error.status === 409 ? t("mediaCorrectionStale") : error.message; }
   finally { correctionBusy = false; updateCorrectionSelection(); }
 }
+let batchSource = null, batchPlan = null, batchGeneration = 0, batchBusy = false;
+function batchMode(enabled) {
+  $('correctionBatch').hidden=!enabled;
+  $('mediaCorrectionFiles').hidden=enabled;
+  $('mediaCorrectionFiles').closest('dialog').querySelector('.correction-actions').hidden=enabled;
+  $('mediaCorrectionMore').hidden=enabled || $('mediaCorrectionMore').dataset.more!=='1';
+  $('mediaCorrectionQuery').disabled=enabled;$('mediaCorrectionScope').disabled=enabled;
+  $('mediaCorrectionQuery').closest('.correction-toolbar').hidden=enabled;
+}
+function selectCorrectionWork(work) {
+  if (!work?.bgm_id) return;
+  const select=$('mediaCorrectionWork'), value=String(work.bgm_id);
+  if (![...select.options].some((option)=>option.value===value)) {
+    const option=document.createElement('option'); option.value=value; option.textContent=preferred(work); select.append(option);
+  }
+  select.value=value;
+}
+function updateBatchControls() {
+  const busy=batchBusy || correctionBusy || correctionLoading;
+  $('correctionBatchPreview').disabled=busy || !batchSource || !$('mediaCorrectionWork').value;
+  $('correctionBatchApply').disabled=busy || batchPlan?.state!=='preview' || Number($('mediaCorrectionWork').value)!==batchPlan.bgmId || Number($('correctionBatchFirst').value)!==batchPlan.first || Number($('correctionBatchTarget').value)!==batchPlan.target;
+  $('correctionBatchUndo').hidden=batchPlan?.state!=='applied';
+  $('correctionBatchUndo').disabled=busy;
+  $('correctionBatchExport').hidden=!batchPlan;
+  ['correctionBatchFirst','correctionBatchTarget','correctionBatchHistory','correctionBatchClose'].forEach((id)=>{$(id).disabled=busy;});
+}
+function renderBatchPlan() {
+  if (!batchPlan) { $('correctionBatchFiles').replaceChildren(); updateBatchControls(); return; }
+  $('correctionBatchStatus').textContent=interpolate(t('batchSummary'),batchPlan)+(batchPlan.state==='preview' ? '' : ' · '+t('mediaCorrectionDone'));
+  $('correctionBatchFiles').innerHTML=`${batchPlan.truncated ? `<p class="muted">${esc(t('batchPreviewLimit'))}</p>` : ''}<table class="data-table"><thead><tr><th>${esc(t('files'))}</th><th>${esc(t('batchBefore'))}</th><th>${esc(t('batchAfter'))}</th></tr></thead><tbody>${batchPlan.files.map((row)=>`<tr><td title="${esc(row.path)}">${esc(row.filename)}</td><td>${esc(row.before)}</td><td>${esc(row.after)}</td></tr>`).join('')}</tbody></table>`;
+  updateBatchControls();
+}
+function openCorrectionBatch(row) {
+  if (batchBusy || correctionBusy) return;
+  batchGeneration++; batchSource={sourceId:row.source_id,directory:row.directory}; batchPlan=null;
+  const numbered=correctionRows.filter((value)=>value.source_id===row.source_id && value.directory===row.directory && value.episode_number!=null).map((value)=>Number(value.episode_number));
+  $('correctionBatchFirst').value=String(numbered.length ? Math.floor(Math.min(...numbered)) : 1);
+  $('correctionBatchTarget').value=$('correctionBatchFirst').value;
+  if (row.bgm_id) selectCorrectionWork(row);
+  batchMode(true); $('correctionBatchDirectory').textContent=row.directory;
+  $('correctionBatchStatus').textContent=t('batchChooseWork'); renderBatchPlan();
+  $('correctionBatch').scrollIntoView({block:'nearest'});
+}
+async function batchAction(action) {
+  if (batchBusy || correctionBusy || correctionLoading) return;
+  if (action==='batch_preview') {
+    if (!batchSource || !$('mediaCorrectionWork').value) return;
+    for (const id of ['correctionBatchFirst','correctionBatchTarget']) if (!$(id).reportValidity()) return;
+  }
+  const generation=++batchGeneration; batchBusy=true; updateBatchControls();
+  $('correctionBatchStatus').textContent=t('maintenanceRunning');
+  try {
+    const request=action==='batch_preview' ? {action,...batchSource,bgmId:Number($('mediaCorrectionWork').value),first:Number($('correctionBatchFirst').value),target:Number($('correctionBatchTarget').value)} : {action,batchId:batchPlan.batchId,digest:batchPlan.digest};
+    const result=await api('/api/library/corrections',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(request)});
+    if (action!=='batch_preview') {catalogRefreshPending=true;radarRefreshPending=true;}
+    if (generation!==batchGeneration || !$('mediaCorrectionsDialog').open) return;
+    batchPlan=result; renderBatchPlan();
+    if (action!=='batch_preview') { await loadCorrectionFiles(); catalogRefreshPending=true; radarRefreshPending=true; }
+  } catch(error) { if (generation===batchGeneration) $('correctionBatchStatus').textContent=error.message; }
+  finally { if (generation===batchGeneration) {batchBusy=false;updateBatchControls();} }
+}
+$('correctionBatchPreview').onclick=()=>batchAction('batch_preview');
+$('correctionBatchApply').onclick=()=>batchAction('batch_apply');
+$('correctionBatchUndo').onclick=()=>batchAction('batch_undo');
+$('correctionBatchClose').onclick=()=>{batchMode(false);batchGeneration++;batchPlan=null;};
+['correctionBatchFirst','correctionBatchTarget'].forEach((id)=>{$(id).oninput=updateBatchControls;});
+$('correctionBatchExport').onclick=async()=>{
+  if (!batchPlan) return;
+  try {
+    const result=await api(`/api/library/corrections?batchId=${encodeURIComponent(batchPlan.batchId)}&export=1`);
+    const url=URL.createObjectURL(new Blob([JSON.stringify(result,null,2)],{type:'application/json'}));
+    const link=document.createElement('a');link.href=url;link.download='AnimeMachine-episode-preview.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  } catch(error) {$('correctionBatchStatus').textContent=error.message;}
+};
+$('correctionBatchHistory').onclick=async()=>{
+  const generation=++batchGeneration;
+  batchMode(true); $('correctionBatchDirectory').textContent=t('batchHistory');
+  batchPlan=null;batchSource=null;updateBatchControls();
+  try {
+    const result=await api('/api/library/corrections?batchHistory=1');
+    if (generation!==batchGeneration || !$('mediaCorrectionsDialog').open) return;
+    $('correctionBatchStatus').textContent=result.items.length ? '' : t('migrationEmpty');
+    $('correctionBatchFiles').innerHTML=result.items.map((row,index)=>`<button type="button" class="text-button batch-history-entry" data-batch-history="${index}">${esc(new Date(row.createdAt*1000).toLocaleString())} · ${esc(row.directory)} (${row.count})</button>`).join('');
+    $('correctionBatchFiles').onclick=(event)=>{
+      const button=event.target.closest('[data-batch-history]'); if (!button) return;
+      batchPlan=result.items[Number(button.dataset.batchHistory)];
+      batchSource={sourceId:batchPlan.sourceId,directory:batchPlan.directory};
+      $('correctionBatchFirst').value=batchPlan.first;$('correctionBatchTarget').value=batchPlan.target;
+      $('correctionBatchDirectory').textContent=batchPlan.directory;selectCorrectionWork(batchPlan.title);renderBatchPlan();
+    };
+  } catch(error) {if(generation===batchGeneration)$('correctionBatchStatus').textContent=error.message;}
+};
+$('mediaCorrectionsDialog').addEventListener('close',()=>{batchGeneration++;batchBusy=false;batchPlan=null;batchSource=null;batchMode(false);});
+
+let libraryReviewGeneration=0,libraryReviewTimer,libraryReviewItems=[],libraryReviewResultKind='matching',libraryReviewLoading=false,libraryReviewAfter=0,libraryReviewQueryKey='';
+async function loadLibraryReview(more=false) {
+  const criteria={kind:$('libraryReviewKind').value,q:$('libraryReviewQuery').value};
+  const key=JSON.stringify(criteria),append=more===true && key===libraryReviewQueryKey;
+  const generation=++libraryReviewGeneration;
+  libraryReviewLoading=true;
+  $('libraryReviewMore').disabled=true;
+  $('libraryReviewList').querySelectorAll('button').forEach((button)=>{button.disabled=true;});
+  $('libraryReviewQuery').dataset.i18nPlaceholder=['editions','completeness'].includes($('libraryReviewKind').value)?'editionReviewSearch':'reviewSearch';
+  $('libraryReviewQuery').placeholder=t($('libraryReviewQuery').dataset.i18nPlaceholder);
+  $('libraryReviewStatus').textContent=t('loadingWorks');
+  try {
+    const result=await api('/api/library/review?'+new URLSearchParams({...criteria,after:append?libraryReviewAfter:0}));
+    if(generation!==libraryReviewGeneration || !$('libraryReviewDialog').open)return;
+    const rows=append ? [...libraryReviewItems,...result.items] : result.items;
+    libraryReviewItems=[...new Map(rows.map((row)=>[row.directory ? `${row.source_id}:${row.directory}` : row.bgm_id,row])).values()];
+    libraryReviewAfter=result.next||0;libraryReviewQueryKey=key;
+    libraryReviewResultKind=result.kind;
+    $('libraryReviewMore').hidden=!result.hasMore;
+    $('libraryReviewStatus').textContent=result.hasMore ? t('reviewLimit') : !libraryReviewItems.length ? t('reviewEmpty') : '';
+    $('libraryReviewList').innerHTML=libraryReviewItems.map((row,index)=>`<article class="library-review-row"><div><b>${esc(row.directory || preferred(row))}</b><small class="muted">${row.count ? esc(row.count)+' · ' : ''}${esc(t(({matching:'reviewMatching',numbering:'reviewNumbering',completeness:'reviewCompleteness',editions:'reviewEditions'})[result.kind]))}</small></div><button type="button" class="tool dark-tool" data-review-open="${index}">${esc(t('reviewOpen'))}</button></article>`).join('');
+  }catch(error){if(generation===libraryReviewGeneration){$('libraryReviewStatus').textContent=error.message;if(!append){libraryReviewItems=[];$('libraryReviewList').replaceChildren();$('libraryReviewMore').hidden=true;}}}
+  finally{if(generation===libraryReviewGeneration){libraryReviewLoading=false;$('libraryReviewMore').disabled=false;$('libraryReviewList').querySelectorAll('button').forEach((button)=>{button.disabled=false;});}}
+}
+$('openLibraryReview').onclick=()=>{showModalDialog($('libraryReviewDialog'));loadLibraryReview();};
+$('libraryReviewKind').onchange=loadLibraryReview;
+$('libraryReviewQuery').oninput=()=>{libraryReviewGeneration++;libraryReviewLoading=true;$('libraryReviewMore').disabled=true;$('libraryReviewList').querySelectorAll('button').forEach((button)=>{button.disabled=true;});clearTimeout(libraryReviewTimer);libraryReviewTimer=setTimeout(loadLibraryReview,260);};
+$('libraryReviewMore').onclick=()=>{if(!libraryReviewLoading)loadLibraryReview(true);};
+$('libraryReviewDialog').addEventListener('close',()=>{libraryReviewGeneration++;clearTimeout(libraryReviewTimer);});
+$('libraryReviewList').onclick=async(event)=>{
+  const button=event.target.closest('[data-review-open]');if(!button || button.disabled || libraryReviewLoading)return;
+  const row=libraryReviewItems[Number(button.dataset.reviewOpen)],kind=libraryReviewResultKind;
+  $('libraryReviewDialog').close();
+  if(kind==='completeness'){showDetail(row.id);return;}
+  if(kind==='editions'){$('editionReviewQuery').value=preferred(row);showModalDialog($('editionReviewDialog'));loadEditionReview();return;}
+  $('mediaCorrectionQuery').value=row.directory;$('mediaCorrectionScope').value='all';selectCorrectionWork(row);
+  showModalDialog($('mediaCorrectionsDialog'));await loadCorrectionFiles();
+};
+
+let plannedTaskItems=[];
+function renderPlannedTasks(rows=plannedTaskItems) {
+  plannedTaskItems=rows;$('plannedTasks').hidden=!rows.length;
+  const html=rows.map((row)=>{
+    const key=row.reason==='retry' ? 'scheduleRetry' : row.reason==='selected_group_pending' ? 'scheduleGroup' : row.reason==='first_episode' ? 'scheduleFirst' : row.reason.startsWith('end_guard') ? 'scheduleGuard' : ['release_wait','release_age','release_window','premiere_wait'].includes(row.reason) ? 'scheduleRelease' : ['collection','confirmed_complete','season_over','irregular','continuous_break'].includes(row.reason) ? 'scheduleCollection' : 'scheduleWeekly';
+    const next=row.nextCheckAt*1000<=Date.now() ? t('scheduleSoon') : new Date(row.nextCheckAt*1000).toLocaleString(language==='zh-Hans'?'zh-CN':language);
+    return `<article class="background-task"><strong>${esc(preferred(row.title))} · ${row.provider==='ani-rss'?'Ani-RSS':'Torrent'}</strong><p class="muted">${esc(t(key))}<br>${esc(interpolate(t('taskNext'),{time:next}))}</p></article>`;
+  }).join('');
+  if($('plannedTasksList').innerHTML!==html)$('plannedTasksList').innerHTML=html;
+}
+
+let editionReviewGeneration = 0, editionReviewTimer, editionReviewAfter = 0, editionReviewExamined = 0, editionReviewItems = [], editionReviewPicks = new Map();
+function renderEditionReview() {
+  $("editionReviewList").innerHTML = editionReviewItems.map((work) => {
+    const movie = work.media_code === "movie";
+    const advice = movie ? "editionReviewMovie" : ({primary:"editionReviewPrimary",complementary:"editionReviewComplementary",duplicates:"editionReviewDuplicates"})[work.recommendation] || "editionReviewUncertain";
+    const rows = work.editions.map((edition) => {
+      const metrics = movie ? [["editionReviewFiles",edition.count]] : [["editionReviewEpisodes",edition.episodes],["editionReviewUnique",edition.uniqueEpisodes]];
+      metrics.push(["editionReviewSize",storageSize(edition.bytes)]);
+      return `<div class="edition-review-row"><div class="edition-review-name"><label class="check"><input type="checkbox" data-edition-pick="${work.bgm_id}" value="${esc(edition.id)}" ${editionReviewPicks.get(work.bgm_id)?.has(edition.id) ? "checked" : ""}><b>${esc(edition.label)}</b></label>${edition.recommended ? `<span class="tag">${esc(t("editionReviewPreferred"))}</span>` : ""}</div><div class="edition-review-metrics" ${movie ? 'data-movie="1"' : ""}>${metrics.map(([key,value]) => `<span><small class="muted">${esc(t(key))}</small><b>${esc(value)}</b></span>`).join("")}</div>${edition.unnumbered && !movie ? `<small class="muted">${esc(interpolate(t("editionReviewUnknown"),{count:edition.unnumbered}))}</small>` : ""}${edition.duplicateFiles ? `<small class="muted">${esc(interpolate(t("editionReviewDuplicateFiles"),{count:edition.duplicateFiles}))}</small>` : ""}<details><summary>${esc(t("editionReviewFolders"))} (${edition.directories.length})</summary>${edition.directories.map((path) => `<div class="muted edition-review-path">${esc(path)}</div>`).join("")}</details></div>`;
+    }).join("");
+    return `<section class="edition-review-card"><h3>${esc(preferred(work))}</h3><p class="muted">${esc(interpolate(t(advice),{edition:work.preferredEdition}))}</p>${rows}<div class="edition-review-actions"><small class="muted">${esc(t("editionOrganizeHint"))}</small><button type="button" class="tool dark-tool" data-edition-organize="${work.bgm_id}" ${editionReviewPicks.get(work.bgm_id)?.size ? "" : "disabled"}>${esc(t("editionOrganize"))}</button></div></section>`;
+  }).join("");
+}
+async function loadEditionReview(more = false) {
+  const generation = ++editionReviewGeneration;
+  if (!more) { editionReviewAfter = 0; editionReviewExamined = 0; editionReviewItems = []; editionReviewPicks.clear(); $("editionReviewList").replaceChildren(); }
+  $("editionReviewMore").disabled = true;
+  $("editionReviewStatus").textContent = t("loadingWorks");
+  try {
+    const query = new URLSearchParams({q:$("editionReviewQuery").value,after:String(editionReviewAfter)});
+    const result = await api(`/api/library/editions?${query}`);
+    if (generation !== editionReviewGeneration || !$("editionReviewDialog").open) return;
+    editionReviewAfter = result.next; editionReviewExamined += result.examined;
+    editionReviewItems.push(...result.items); renderEditionReview();
+    $("editionReviewStatus").textContent = !editionReviewItems.length && !result.hasMore ? t("editionReviewEmpty") : interpolate(t("editionReviewProgress"),{count:editionReviewExamined,matches:editionReviewItems.length});
+    $("editionReviewMore").hidden = !result.hasMore;
+  } catch (error) { if (generation === editionReviewGeneration) $("editionReviewStatus").textContent = error.message; }
+  finally { if (generation === editionReviewGeneration) $("editionReviewMore").disabled = false; }
+}
+$("compareLibraryEditions").onclick = () => { showModalDialog($("editionReviewDialog")); loadEditionReview(); };
+$("editionReviewList").onchange = (event) => {
+  const box=event.target.closest('[data-edition-pick]'); if(!box)return;
+  const identity=Number(box.dataset.editionPick), picks=editionReviewPicks.get(identity) || new Set();
+  if(box.checked)picks.add(box.value);else picks.delete(box.value);
+  editionReviewPicks.set(identity,picks);
+  $("editionReviewList").querySelector(`[data-edition-organize="${identity}"]`).disabled=!picks.size;
+};
+$("editionReviewList").onclick = async (event) => {
+  const button=event.target.closest('[data-edition-organize]');if(!button || button.disabled)return;
+  if(migrationBusy){$("editionReviewStatus").textContent=t('migrationBusy');return;}
+  const generation=editionReviewGeneration, identity=Number(button.dataset.editionOrganize);
+  button.disabled=true;
+  $('editionReviewStatus').textContent=t('loadingWorks');
+  try {
+    const result=await api('/api/library/editions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({bgmId:identity,editions:[...(editionReviewPicks.get(identity)||[])]})});
+    if(generation!==editionReviewGeneration || !$("editionReviewDialog").open)return;
+    $("editionReviewDialog").close();layoutPreviewGeneration++;migrationPlan=null;migrationBusy=false;
+    migrationRows=result.mappings.map((row)=>({current:row.source,proposed:row.target,bgmId:row.bgmId,reason:'manual',selected:true}));
+    $('migrationEditor').hidden=true;$('migrationCopy').checked=false;renderMigrationRows();
+    $('layoutPreviewStatus').textContent=t('editionOrganizeHint');showModalDialog($('layoutPreviewDialog'));
+  }catch(error){if(generation===editionReviewGeneration)$('editionReviewStatus').textContent=error.message;}
+  finally{if(button.isConnected)button.disabled=!(editionReviewPicks.get(identity)?.size);}
+};
+$("editionReviewMore").onclick = () => loadEditionReview(true);
+$("editionReviewQuery").oninput = () => {
+  editionReviewGeneration++; $("editionReviewMore").disabled = true;
+  clearTimeout(editionReviewTimer); editionReviewTimer = setTimeout(() => loadEditionReview(),260);
+};
+$("editionReviewDialog").addEventListener("close", () => { editionReviewGeneration++; clearTimeout(editionReviewTimer); });
 $("openMediaCorrections").onclick = () => { showModalDialog($("mediaCorrectionsDialog")); loadCorrectionFiles(); };
 $("mediaCorrectionQuery").oninput = () => { correctionGeneration++; correctionLoading = true; updateCorrectionSelection(); clearTimeout(correctionQueryTimer); correctionQueryTimer = setTimeout(() => loadCorrectionFiles(),260); };
 $("mediaCorrectionScope").onchange = () => loadCorrectionFiles();
@@ -9001,6 +10377,9 @@ async function initialize() {
     configuredSort = preferences.sort || "recent_episode";
     sort = configuredSort;
     direction = preferences.sortDirection || "asc";
+    radarLongEnabled = preferences.radarLongEnabled === true;
+    if (!radarLongEnabled && radarSeason === 3) radarSeason = 1;
+    renderRadarLongToggle();
     fill("era", o.eras);
     fill("source_type", o.source_types, "source");
     fill("studio", o.studios);

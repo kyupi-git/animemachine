@@ -51,6 +51,12 @@ class LibrarySleepTests(unittest.TestCase):
             os.environ['ANM_LIBRARY_DIR'] = str(self.library)
             self.assertEqual(str(self.library), sleep.current_config()['deployment']['libraryUncRoot'])
 
+    def test_walk_checks_sleep_before_canonicalizing_the_media_root(self):
+        with mock.patch.object(path_policy,'require_awake',side_effect=sleep.StorageSleepingError('sleeping')), \
+                mock.patch.object(path_policy,'canonical_existing',side_effect=AssertionError('storage touched')):
+            with self.assertRaises(sleep.StorageSleepingError):
+                list(path_policy.walk_files(self.library,config=self.config))
+
     def test_daily_intervals_have_exclusive_end_and_support_midnight(self):
         for clock, expected in [('22:59', False), ('23:00', True), ('23:59', True), ('00:00', True), ('07:59', True), ('08:00', False)]:
             with self.subTest(clock=clock):

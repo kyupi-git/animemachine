@@ -18,16 +18,13 @@ from typing import Any, Callable, Iterable
 from ..storage import AVAILABLE, StorageUnavailableError, status_for_path
 from ..storage.sleep import require_awake, StorageSleepingError
 from ..storage.path_policy import is_junction
-from .layout import WORK_DIRECTORY_RE
+from .layout import WORK_DIRECTORY_RE, SERIES_DIRECTORY_RE, episode_segment
 from . import media as library_media
+from ..catalog.episodes import parse_episode, normalize_sequence, _episode_start_number
+from . import editions, inventory
 
 VIDEO = library_media.VIDEO_SUFFIXES
 YEAR = re.compile(r"\s*[（(](?P<year>19\d{2}|20\d{2})[）)]\s*$")
-EPISODE_PATTERNS = (
-    re.compile(r"(?i)(?:^|[^A-Z0-9])S(?P<season>\d{1,3})E(?P<episode>\d{1,4})(?:[^A-Z0-9]|$)"),
-    re.compile(r"(?i)(?:^|[\[\s._-])(?:EP?|Episode)[ ._-]*(?P<episode>\d{1,4})(?:v\d+)?(?:[\]\s._-]|$)"),
-    re.compile(r"(?:第\s*)?(?P<episode>\d{1,4})\s*(?:話|话|集)"),
-)
 ANI_RSS_SECTIONS = {"番剧": "tv", "劇場版": "movie", "剧场版": "movie"}
 TECHNICAL_FOLDER = re.compile(r"(?i)^(?:season|series|s|part|cour|vol(?:ume)?)[ ._-]*\d+(?:[ ._-]*(?:part|cour)[ ._-]*\d+)?$")
 TECHNICAL_TEXT = re.compile(r"(?ix)(?:\[[^\]]{1,120}\]|\([^)]*(?:1080|720|2160|web|bd|hevc|avc|x26)[^)]*\)|"
@@ -54,7 +51,7 @@ CREATE TABLE IF NOT EXISTS external_media_file(
 );
 CREATE INDEX IF NOT EXISTS ix_external_media_anime ON external_media_file(anime_id,match_state);
 """
-MATCH_RULE_VERSION = 4
+MATCH_RULE_VERSION = 6
 _SCAN_LOCKS_GUARD = threading.Lock()
 _SCAN_LOCKS: dict[str, threading.Lock] = {}
 
@@ -67,7 +64,7 @@ def _source_scan_lock(source_id: str) -> threading.Lock:
 def local_source(config: dict[str, Any]) -> dict[str, Any]:
     root = str(config.get('deployment', {}).get('libraryUncRoot') or '').strip()
     return {'id': 'local:' + hashlib.sha256(root.encode()).hexdigest()[:20],
-            'kind': 'local', 'path': root, 'enabled': bool(root), 'readOnly': True, 'scanMinutes': 60}
+            'kind': 'local', 'path': root, 'enabled': bool(root), 'readOnly': True, 'scanMinutes': 360}
 
 
 def configured_sources(config: dict[str, Any]) -> list[dict[str, Any]]:
@@ -118,6 +115,10 @@ def reconcile_sources(db_path: Path, config: dict[str, Any] | Callable[[], dict[
 
 
 def _source_current(db: sqlite3.Connection, source_id: str, kind: str, root: Path) -> bool:
+    from .migration import active
+    filename=next((row[2] for row in db.execute('PRAGMA database_list') if row[1]=='main'),'')
+    if filename and active(root,Path(filename)):
+        return False
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='external_media_configuration'").fetchone():
         return True
     row = db.execute("SELECT sources_json FROM external_media_configuration WHERE singleton=1").fetchone()
@@ -171,15 +172,88 @@ def _title_hint(root: Path, path: Path, kind: str) -> tuple[str, int | None, str
 
 
 def _episode_hint(name: str) -> tuple[int | None, int | None]:
-    for pattern in EPISODE_PATTERNS:
-        match = pattern.search(name)
-        if match:
-            season = match.groupdict().get("season")
-            return int(season) if season else None, int(match.group("episode"))
-    return None, None
+    season, episode = parse_episode(name)
+    return season, int(episode) if episode is not None and episode.is_integer() else None
+
+
+def _normalize_numbering(db: sqlite3.Connection, anime_ids: set[int] | None = None) -> None:
+    """Publish one consistent numbering scheme per work/release edition."""
+    where = '' if anime_ids is None else ' AND anime_id IN (SELECT anime_id FROM scan_dirty_work)'
+    if anime_ids is not None:
+        db.execute('DELETE FROM scan_dirty_work')
+        db.executemany('INSERT INTO scan_dirty_work VALUES(?)', ((value,) for value in anime_ids))
+    rows=list(db.execute("SELECT absolute_path,anime_id,episode_number,evidence_json FROM scan_file WHERE match_state='verified' AND episode_number IS NOT NULL" + where))
+    versions=editions.classify([Path(row[0]) for row in rows])
+    groups: dict[tuple[int,str],list[Any]]={}
+    for row in rows:
+        groups.setdefault((int(row[1]),versions[Path(row[0])][0]),[]).append(row)
+    for (anime_id,_),members in groups.items():
+        cursor=db.execute('SELECT * FROM anime_work WHERE id=?',(anime_id,))
+        work=dict(zip((field[0] for field in cursor.description),cursor.fetchone()))
+        count=int(work.get('episode_count') or 0)
+        start=_episode_start_number(db,anime_id,count,work.get('episode_start_number')) if count else None
+        parsed=[]
+        for row in members:
+            evidence=json.loads(row[3] or '{}')
+            number=evidence.get('rawEpisode',row[2])
+            parsed.append((row[0],float(number),evidence))
+        mapping,scheme=normalize_sequence((number for _,number,_ in parsed),count,start)
+        for path,number,evidence in parsed:
+            evidence.update(rawEpisode=number,numbering=scheme,numberingStart=start)
+            db.execute('UPDATE scan_file SET episode_number=?,evidence_json=? WHERE absolute_path=?',
+                       (mapping[number],json.dumps(evidence,ensure_ascii=False),path))
+
+
+def _publish_checkpoint(db: sqlite3.Connection, source_id: str, kind: str, root: Path,
+                        generation: dict[str, str], stamp: str, paths: list[str],
+                        works: set[int], scanned: int) -> None:
+    """Expose verified initial results without removing any unvisited files.
+
+    The indexed file fingerprints and directory cache are durable checkpoints.
+    A restart revalidates the tree and reuses these matches, rather than trusting
+    an old traversal cursor after files may have changed while stopped.
+    """
+    _normalize_numbering(db, works)
+    db.execute('DELETE FROM scan_dirty_path')
+    db.executemany('INSERT INTO scan_dirty_path VALUES(?)', ((path,) for path in paths))
+    db.execute('DELETE FROM publish_file')
+    db.execute('''INSERT INTO publish_file SELECT * FROM scan_file WHERE
+        absolute_path IN (SELECT absolute_path FROM scan_dirty_path)
+        OR anime_id IN (SELECT anime_id FROM scan_dirty_work)''')
+    # A sequel's absolute/local numbering may only become clear after all of
+    # its release folders are inspected. Keep those files staged until closure.
+    for anime_id, in db.execute('SELECT DISTINCT anime_id FROM publish_file WHERE anime_id IS NOT NULL').fetchall():
+        cursor = db.execute('SELECT * FROM anime_work WHERE id=?', (anime_id,))
+        work = dict(zip((field[0] for field in cursor.description), cursor.fetchone()))
+        count = int(work.get('episode_count') or 0)
+        start = _episode_start_number(db, anime_id, count, work.get('episode_start_number')) if count else None
+        if start and start > 1:
+            db.execute('DELETE FROM publish_file WHERE anime_id=?', (anime_id,))
+    db.commit()
+    db.execute('BEGIN IMMEDIATE')
+    if _catalog_generation(db) != generation or not _source_current(db, source_id, kind, root):
+        raise _SupersededScan('media source or catalog changed during scan')
+    db.execute('''INSERT INTO external_library_source VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(source_id) DO UPDATE SET scan_state=excluded.scan_state,
+        evidence_json=excluded.evidence_json''',
+        (source_id, kind, str(root), 1, 'scanning', '1970-01-01T00:00:00+00:00',
+         json.dumps({'followLinks': False, 'matchRuleVersion': MATCH_RULE_VERSION,
+                     'catalogGeneration': generation, 'storageState': AVAILABLE,
+                     'checkpointFiles': scanned, 'attemptedAt': stamp})))
+    from . import corrections
+    corrections.apply_overrides(db, table='publish_file', source_id=source_id, refresh_original=True)
+    columns = [str(row[1]) for row in db.execute('PRAGMA table_info(external_media_file)')]
+    updates = ','.join(f'{name}=excluded.{name}' for name in columns if name not in {'source_id', 'absolute_path'})
+    db.execute('INSERT INTO external_media_file SELECT * FROM publish_file WHERE 1 '
+               'ON CONFLICT(source_id,absolute_path) DO UPDATE SET ' + updates)
+    db.commit()
 
 
 def _catalog_directory_hint(value: str) -> tuple[str, int | None] | None:
+    series = SERIES_DIRECTORY_RE.fullmatch(value)
+    if series is not None:
+        # A franchise's first year does not identify a particular remake/season.
+        return series.group('title'), None
     match = WORK_DIRECTORY_RE.fullmatch(value)
     if match is None:
         return None
@@ -198,6 +272,7 @@ def _clean_title(value: str) -> tuple[str, int | None]:
     value = re.sub(r"(?i)(?:^|[\s._-])S\d{1,3}E\d{1,4}.*$", " ", value)
     value = re.sub(r"(?i)(?:^|[\s._-])(?:EP?|Episode)[ ._-]*\d{1,4}.*$", " ", value)
     value = re.sub(r"(?:第\s*)?\d{1,4}\s*(?:話|话|集).*$", " ", value)
+    value = re.sub(r"(?i)\s+-\s+\d{1,6}(?:v\d+)?(?:\s.*)?$", " ", value)
     return re.sub(r"[\s._-]+$", "", value).strip(" ._-[]【】"), year
 
 
@@ -219,19 +294,29 @@ def _title_hints(root: Path, path: Path, kind: str) -> list[tuple[str, int | Non
     preferred, preferred_year, preferred_media = _title_hint(root, path, kind)
     candidates: list[tuple[str, int | None, str | None, str]] = []
     media = preferred_media or _media_hint(relative)
-    if preferred and not TECHNICAL_FOLDER.fullmatch(preferred):
+    if preferred and not TECHNICAL_FOLDER.fullmatch(preferred) and episode_segment(preferred) is None:
         candidates.append((preferred, preferred_year, media, "layout"))
+        primary = re.match(r'^(.{4,}?)\s+[A-Za-z].{3,}$', preferred)
+        if primary and re.search(r'[\u3040-\u30ff\u3400-\u9fff]', primary[1]):
+            candidates.append((primary[1], preferred_year, media, 'layout_exact'))
     inherited_year = preferred_year
     for part in reversed(relative.parts[:-1]):
         cleaned, year = _clean_title(part)
         inherited_year = inherited_year or year
-        if (not cleaned or len(cleaned) == 1 or TECHNICAL_FOLDER.fullmatch(cleaned)
+        if (not cleaned or len(cleaned) == 1 or TECHNICAL_FOLDER.fullmatch(cleaned) or episode_segment(part) is not None
                 or cleaned.casefold() in {"anime", "media", "video", "videos", "complete", "incomplete", "番剧", "番劇", "剧场版", "劇場版"}):
             continue
         candidates.append((cleaned, year or inherited_year, media, "ancestor"))
     filename_title, filename_year = _clean_title(path.stem)
     if filename_title:
         candidates.append((filename_title, filename_year or inherited_year, media, "filename"))
+    # Older DVD/BD releases often put the complete title inside brackets too.
+    # These tokens are accepted only when they match a Catalog title exactly;
+    # group names, codecs and arbitrary bracket comments are not fuzzy queries.
+    tokens = re.findall(r'\[([^\]]{2,240})\]', path.stem)
+    for token in tokens[1:]:
+        if not normalize(token).isdecimal():
+            candidates.append((token, filename_year or inherited_year, media, "filename_exact"))
     result: list[tuple[str, int | None, str | None, str]] = []
     seen: set[tuple[str, int | None, str | None]] = set()
     for title, year, medium, source in candidates:
@@ -242,13 +327,16 @@ def _title_hints(root: Path, path: Path, kind: str) -> list[tuple[str, int | Non
 
 
 def _media_files(root: Path) -> Iterable[Path]:
+    from .migration import read_checkpoint
     pending = [root]
     while pending:
         current = pending.pop()
+        read_checkpoint()
         require_awake(current)
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
+                    read_checkpoint()
                     require_awake(current)
                     if is_junction(entry.path):
                         continue
@@ -261,8 +349,23 @@ def _media_files(root: Path) -> Iterable[Path]:
                         path = Path(entry.path)
                         if library_media.is_main_video(path.relative_to(root)):
                             yield path
+        except (StorageSleepingError, inventory.ScanDeferred):
+            raise
         except OSError as exc:
             raise StorageUnavailableError(exc.errno or 0, f"storage unavailable: {root}") from exc
+
+
+def _media_records(root: Path, db_path: Path, kind: str, *, force: bool,
+                   config: dict[str, Any] | None) -> Iterable[tuple[Path, int, int]]:
+    if kind == 'local':
+        for item in inventory.walk_metadata(root, db_path=db_path, config=config, force=force):
+            path = Path(item['path'])
+            if library_media.is_main_video(path.relative_to(root)):
+                yield path, item['bytes'], item['mtimeNs']
+    else:
+        for path in _media_files(root):
+            info = path.stat()
+            yield path, info.st_size, info.st_mtime_ns
 
 
 def _title_index(db: sqlite3.Connection) -> dict[str, int | set[int]]:
@@ -313,17 +416,18 @@ def _resolve(db: sqlite3.Connection, index: dict[str, int | set[int]], title: st
         subscription_ids = set()
     if len(subscription_ids) == 1:
         resolved = next(iter(subscription_ids))
-        return resolved, "verified", {"mode": "ani_rss_subscription_title", "exactTitleCandidates": [resolved]}
+        actual = db.execute('SELECT media_code FROM anime_work WHERE id=?',(resolved,)).fetchone()
+        if not media or (actual and actual[0]==media):
+            return resolved, "verified", {"mode": "ani_rss_subscription_title", "exactTitleCandidates": [resolved]}
     matched = index.get(query, set())
     candidates = [matched] if isinstance(matched, int) else sorted(matched)
     evidence: dict[str, Any] = {"exactTitleCandidates": candidates}
-    if len(candidates) > 1 and media:
+    if candidates and media:
         marks = ",".join("?" for _ in candidates)
         media_candidates = [int(row[0]) for row in db.execute(
             f"SELECT id FROM anime_work WHERE id IN ({marks}) AND media_code=?", (*candidates, media))]
-        if media_candidates:
-            candidates = media_candidates
-            evidence["mediaFilteredCandidates"] = candidates
+        candidates = media_candidates
+        evidence["mediaFilteredCandidates"] = candidates
     if len(candidates) > 1 and year:
         marks = ",".join("?" for _ in candidates)
         year_candidates = [int(row[0]) for row in db.execute(
@@ -430,8 +534,13 @@ def scan(db_path: Path, sources: list[dict[str, Any]],
             if progress:
                 progress({key: base[key] + int(partial.get(key, 0)) for key in totals})
         try:
-            partial = _scan_unlocked(db_path, [source], source_progress if progress else None,
-                                    force=force, config=config)
+            from .migration import scan_reservation
+            with scan_reservation(Path(str(source.get('path') or '')), db_path) as acquired:
+                if acquired:
+                    partial = _scan_unlocked(db_path, [source], source_progress if progress else None,
+                                            force=force, config=config)
+                else:
+                    partial = {**{key: 0 for key in totals}, 'deferred': 1}
         finally:
             source_lock.release()
         for key in totals:
@@ -451,6 +560,11 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
         migrate(db)
         db.execute("PRAGMA temp_store=FILE")
         db.execute("CREATE TEMP TABLE scan_file AS SELECT * FROM external_media_file WHERE 0")
+        db.execute('CREATE INDEX scan_work ON scan_file(anime_id)')
+        db.execute('CREATE UNIQUE INDEX scan_path ON scan_file(source_id,absolute_path)')
+        db.execute('CREATE TEMP TABLE scan_dirty_work(anime_id INTEGER PRIMARY KEY)')
+        db.execute('CREATE TEMP TABLE scan_dirty_path(absolute_path TEXT PRIMARY KEY)')
+        db.execute('CREATE TEMP TABLE publish_file AS SELECT * FROM external_media_file WHERE 0')
         index = None
         index_generation = None
         resolution_cache: dict[tuple[str, int | None, str | None], tuple[int | None, str, dict[str, Any]]] = {}
@@ -494,7 +608,8 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                     if last <= now + dt.timedelta(minutes=1) and now - last < dt.timedelta(minutes=interval):
                         stats["deferred"] += 1
                         continue
-            if previous and str(previous[2]) != 'ready' and not force_remap and not force:
+            if (previous and str(previous[2]) not in {'ready', 'scanning'}
+                    and 'checkpointFiles' not in previous_evidence and not force_remap and not force):
                 with contextlib.suppress(ValueError):
                     attempted = dt.datetime.fromisoformat(str(previous_evidence.get('attemptedAt', '')).replace('Z', '+00:00'))
                     if dt.timedelta(0) <= dt.datetime.now(dt.timezone.utc) - attempted < dt.timedelta(seconds=60):
@@ -527,32 +642,46 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                 continue
             stats["sources"] += 1
             source_counters = {key: stats[key] for key in ("files", "unchanged", "verified", "ambiguous", "unmatched")}
+            progressive = not previous or (not source_changed and 'checkpointFiles' in previous_evidence)
+            dirty_paths: list[str] = []
+            dirty_works: set[int] = set()
+
+            def checkpoint(path: str) -> None:
+                if not progressive:
+                    return
+                dirty_paths.append(path)
+                row = db.execute('SELECT anime_id FROM scan_file WHERE absolute_path=?', (path,)).fetchone()
+                if row and row[0] is not None:
+                    dirty_works.add(int(row[0]))
+                if len(dirty_paths) >= 250:
+                    _publish_checkpoint(db, source_id, kind, root, generation, stamp, dirty_paths,
+                                        dirty_works, stats['files'] - source_counters['files'])
+                    dirty_paths.clear()
+                    dirty_works.clear()
+
             db.execute('DELETE FROM scan_file')
             db.commit()
             try:
-                for path in _media_files(root):
+                for path, size, mtime_ns in _media_records(root, db_path, kind, force=force, config=config):
                     absolute = str(path.absolute())
-                    try:
-                        info = path.stat()
-                    except OSError as exc:
-                        raise StorageUnavailableError(exc.errno or 0, f"storage unavailable: {root}") from exc
                     prior_file = db.execute(
                         "SELECT size,mtime_ns,match_state FROM external_media_file WHERE source_id=? AND absolute_path=?",
                         (source_id, absolute),
                     ).fetchone()
-                    if (not force_remap and prior_file and int(prior_file[0]) == int(info.st_size)
-                            and int(prior_file[1]) == int(info.st_mtime_ns)):
+                    if (not force_remap and prior_file and int(prior_file[0]) == int(size)
+                            and int(prior_file[1]) == int(mtime_ns)):
                         db.execute('INSERT INTO scan_file SELECT * FROM external_media_file WHERE source_id=? AND absolute_path=?',
                                    (source_id, absolute))
                         override = db.execute('SELECT original_json,size,mtime_ns FROM external_media_override WHERE source_id=? AND absolute_path=?',
                                               (source_id,absolute)).fetchone()
-                        if override and int(override[1]) == info.st_size and int(override[2]) == info.st_mtime_ns:
+                        if override and int(override[1]) == size and int(override[2]) == mtime_ns:
                             automatic = json.loads(override[0])
                             db.execute('UPDATE scan_file SET anime_id=?,match_state=?,episode_number=?,evidence_json=? WHERE source_id=? AND absolute_path=?',
                                        (automatic['anime_id'],automatic['match_state'],automatic['episode_number'],automatic['evidence_json'],source_id,absolute))
                         db.execute("UPDATE scan_file SET last_seen_at=? WHERE source_id=? AND absolute_path=?",
                                    (stamp, source_id, absolute))
                         stats["files"] += 1; stats["unchanged"] += 1; stats[str(prior_file[2])] += 1
+                        checkpoint(absolute)
                         if stats["files"] % 250 == 0 and progress:
                             progress(dict(stats))
                         continue
@@ -562,7 +691,12 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                     title, year, media, _ = hints[0] if hints else (path.parent.name, None, None, "fallback")
                     resolved: list[tuple[int, dict[str, Any], str]] = []
                     attempted: list[dict[str, Any]] = []
+                    layout_resolved = False
                     for hint_title, hint_year, hint_media, hint_source in hints:
+                        if layout_resolved and hint_source == 'ancestor':
+                            continue
+                        if hint_source.endswith('_exact') and normalize(hint_title) not in (index or {}):
+                            continue
                         cache_key = (normalize(hint_title), hint_year, hint_media)
                         if cache_key not in resolution_cache:
                             if len(resolution_cache) >= 4096:
@@ -573,8 +707,8 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                                           "source": hint_source, "state": candidate_state})
                         if candidate_id is not None and candidate_state == "verified":
                             resolved.append((candidate_id, candidate_evidence, hint_title))
-                            if hint_source == "layout":
-                                break
+                            if hint_source in {"layout", "layout_exact"}:
+                                layout_resolved = True
                     identities = {item[0] for item in resolved}
                     if len(identities) == 1:
                         anime_id, match_state = identities.pop(), "verified"
@@ -588,18 +722,21 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                     stats["files"] += 1
                     stats[match_state] += 1
                     db.execute("INSERT INTO scan_file VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (source_id, absolute, int(info.st_size), int(info.st_mtime_ns), anime_id, match_state, title, year, media,
+                        (source_id, absolute, int(size), int(mtime_ns), anime_id, match_state, title, year, media,
                          season_number, episode_number, json.dumps(evidence, ensure_ascii=False), stamp))
+                    checkpoint(absolute)
                     if stats["files"] % 250 == 0 and progress:
                         progress(dict(stats))
-                # Filesystem reads only update the temporary snapshot. Hold the
-                # Catalog write lock solely for the completed publication.
+                # Only closure may remove files absent from the complete scan.
+                _normalize_numbering(db)
                 db.commit()
                 db.execute('BEGIN IMMEDIATE')
                 current = _catalog_generation(db)
                 if current != generation or not _source_current(db, source_id, kind, root):
                     raise _SupersededScan('media source or catalog changed during scan')
-                db.execute("""INSERT OR REPLACE INTO external_library_source VALUES(?,?,?,?,?,?,?)""",
+                db.execute("""INSERT INTO external_library_source VALUES(?,?,?,?,?,?,?)
+                    ON CONFLICT(source_id) DO UPDATE SET kind=excluded.kind,root_path=excluded.root_path,
+                    scan_state=excluded.scan_state,last_scan_at=excluded.last_scan_at,evidence_json=excluded.evidence_json""",
                            (source_id, kind, str(root), 1, 'ready', stamp,
                             json.dumps({'followLinks': False, 'matchRuleVersion': MATCH_RULE_VERSION,
                                         'catalogGeneration': generation, 'storageState': AVAILABLE})))
@@ -613,8 +750,14 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                 for counter, value in source_counters.items():
                     stats[counter] = value
                 stats['deferred'] += 1
+            except (StorageSleepingError, inventory.ScanDeferred):
+                db.rollback()
+                for counter,value in source_counters.items():
+                    stats[counter]=value
+                stats['deferred']+=1
             except (StorageUnavailableError, OSError):
                 db.rollback()
+                checkpoint_count = stats['files'] - source_counters['files']
                 for counter, value in source_counters.items():
                     stats[counter] = value
                 last_scan = str(previous[0]) if previous else "1970-01-01T00:00:00+00:00"
@@ -629,7 +772,8 @@ def _scan_unlocked(db_path: Path, sources: list[dict[str, Any]],
                     (source_id, kind, str(root), 1, "unavailable", last_scan,
                      json.dumps({"followLinks": False, "matchRuleVersion": MATCH_RULE_VERSION,
                                  "storageState": "unavailable", "attemptedAt": stamp,
-                                 "catalogGeneration": generation})))
+                                 "catalogGeneration": generation,
+                                 **({'checkpointFiles': checkpoint_count} if progressive else {})})))
                 db.commit()
                 stats["unavailable"] += 1
             if progress: progress(dict(stats))
@@ -668,7 +812,8 @@ def status(db: sqlite3.Connection, anime_id: int) -> dict[str, Any] | None:
     return {
         "state": "existing" if any(row['kind'] == 'local' for row in rows) else "external", "managed": False,
         "inspectionMode": "local_inventory" if any(row['kind'] == 'local' for row in rows) else "external_readonly",
-        "storageState": "available" if all(str(row["source_scan_state"]) == "ready" for row in rows) else "unavailable",
+        "storageState": "available" if all(str(row["source_scan_state"]) in {"ready", "scanning"} for row in rows) else "unavailable",
+        "indexing": any(str(row["source_scan_state"]) == "scanning" for row in rows),
         "targets": sorted(directories.values(), key=lambda item: (item["origin"], item["path"].casefold())),
         "observedFiles": len(rows), "observedEpisodes": episodes,
     }

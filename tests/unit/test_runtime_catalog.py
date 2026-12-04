@@ -72,11 +72,48 @@ class RuntimeCatalogTests(unittest.TestCase):
 
     def test_work_state_fingerprint_changes_without_timestamp_change(self) -> None:
         with contextlib.closing(sqlite3.connect(":memory:")) as db:
-            db.execute("CREATE TABLE anime_work(work_id INTEGER,library_state TEXT,scope_state TEXT)")
-            db.execute("INSERT INTO anime_work VALUES(1,'absent','active')")
+            db.execute("CREATE TABLE anime_work(work_id INTEGER,library_state TEXT,scope_state TEXT,target_unc TEXT,directory_name TEXT,series_unc TEXT)")
+            db.execute("INSERT INTO anime_work VALUES(1,'absent','active','/Library/Old','Old',NULL)")
             before = runtime_catalog._work_state_signal(db)
             db.execute("UPDATE anime_work SET library_state='existing'")
             self.assertNotEqual(before, runtime_catalog._work_state_signal(db))
+            before=runtime_catalog._work_state_signal(db)
+            db.execute("UPDATE anime_work SET target_unc='/Library/New'")
+            self.assertNotEqual(before,runtime_catalog._work_state_signal(db))
+
+    def test_catalog_and_detail_share_the_long_running_scope_switch(self):
+        from animemachine.catalog import service
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db,db:
+            db.execute("UPDATE runtime_work SET scope_state='excluded_long_running'")
+        for excluded in (False,True):
+            self.config['scope']['excludeLongRunningContinuous']=excluded
+            result=service.query_catalog(self.db_path,{'availability':['torrent'],'limit':['all'],'sort':['title']},self.config)
+            self.assertEqual(not excluded,self.anime_id in {row['id'] for row in result['items']})
+
+    def test_long_tv_cross_season_view_preserves_hidden_and_paused_state(self):
+        from animemachine.catalog import service
+        from animemachine.integrations import ani_rss
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db,db:
+            ani_rss.migrate(db)
+            db.execute("UPDATE anime_work SET episode_count=1001,start_month='1996-01',raw_date='1996-01-08',media_code='tv' WHERE id=?",(self.anime_id,))
+            identity=db.execute('SELECT bgm_id FROM anime_work WHERE id=?',(self.anime_id,)).fetchone()[0]
+            db.execute('''INSERT INTO ani_rss_subscription(remote_id,anime_id,title,enabled,subscription_kind,current_episode,
+                total_episode,remote_state,first_seen_at,last_seen_at,evidence_json) VALUES('long',?,'Conan',1,'follow',1001,1001,'subscribed','','','{}')''',(self.anime_id,))
+        params={'radar':['1'],'limit':['all'],'start_from':['2026-09'],'start_to':['2026-11']}
+        ordinary=service.query_catalog(self.db_path,params,self.config)
+        self.assertNotIn(self.anime_id,{row['id'] for row in ordinary['items']})
+        for mode in ('continuing','include_continuing'):
+            result=service.query_catalog(self.db_path,{**params,mode:['1']},self.config)
+            row=next(row for row in result['items'] if row['id']==self.anime_id)
+            self.assertTrue(row['continuing'])
+            hidden=service.query_catalog(self.db_path,{**params,mode:['1']},self.config,hidden_bgm_ids=[identity])
+            self.assertNotIn(self.anime_id,{row['id'] for row in hidden['items']})
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db,db:
+            db.execute('UPDATE ani_rss_subscription SET enabled=0')
+        result=service.query_catalog(self.db_path,{**params,'continuing':['1']},self.config)
+        self.assertIn(self.anime_id,{row['id'] for row in result['items']})
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(0,db.execute("SELECT enabled FROM ani_rss_subscription WHERE remote_id='long'").fetchone()[0])
 
     def test_scanner_refresh_preserves_submitted_jobs_paths_maps_and_media(self) -> None:
         from animemachine.catalog.migrations import migrate
@@ -104,12 +141,46 @@ class RuntimeCatalogTests(unittest.TestCase):
         self.assertEqual(1, reused['snapshotReused'])
 
     def test_completed_approved_additions_enter_cached_playback_inventory(self) -> None:
-        from animemachine.integrations import playback
+        from animemachine import background
+        from animemachine.integrations import playback, qbt_runtime
+        from animemachine.torrents import download_tasks
         plan = runtime_catalog.create_plan(self.db_path, self.config, {"animeIds": [self.anime_id]})
+        runtime_catalog.stage_plan_submission(self.db_path, plan["planId"], Path(self.temp.name) / "plan.json")
         runtime_catalog.finish_plan_submission(self.db_path, plan['planId'], success=True)
+        target = self.target / "Episode 01.mkv"
+        fixture = {"hash": self.info_hash, "state": "stoppedUP", "progress": 1, "content_path": "/downloads/incomplete"}
         with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
-            self.assertEqual(1, runtime_catalog.record_completed_media(db, self.info_hash))
-            self.assertEqual(0, runtime_catalog.record_completed_media(db, self.info_hash))
+            db.execute("UPDATE runtime_work SET library_state='existing'")
+            db.execute("""INSERT INTO runtime_asset VALUES(1,?,?,1000,NULL,NULL,?,0,NULL,'current',?,?)""",
+                       (str(target), str(self.target), self.info_hash, '{"basis":"completed_approved_download"}', runtime_catalog.utcnow()))
+
+        def refresh(rows):
+            with mock.patch.object(qbt_runtime, "fetch", return_value=rows), mock.patch.dict(
+                    "os.environ", {"ANM_STATE_DIR": str(Path(self.temp.name) / "state")}):
+                return qbt_runtime.refresh(self.db_path, "http://localhost", "anm", self.config)
+
+        self.assertEqual([], refresh([{**fixture, "state": "moving"}])["completedAnimeIds"])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(1, db.execute("SELECT count(*) FROM runtime_asset").fetchone()[0])
+        self.assertEqual(1, refresh([fixture])["unfiled"])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual(0, db.execute("SELECT count(*) FROM runtime_asset").fetchone()[0])
+            self.assertEqual("queued", db.execute("SELECT library_state FROM runtime_work").fetchone()[0])
+            self.assertEqual("unfiled", download_tasks.stored_for_anime(db, self.anime_id)[0]["state"])
+        self.target.mkdir(exist_ok=True)
+        target.write_bytes(b"wrong size")
+        self.assertEqual(1, refresh([fixture])["unfiled"])
+        target.write_bytes(b"x" * 1000)
+        finished = {**fixture, "save_path": plan["jobs"][0]["savePath"]}
+        self.assertEqual([self.anime_id], refresh([finished])["completedAnimeIds"])
+        self.assertEqual([], refresh([finished])["completedAnimeIds"])
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db:
+            self.assertEqual("existing", db.execute("SELECT library_state FROM runtime_work").fetchone()[0])
+            self.assertEqual("verified_completed_download", db.execute(
+                "SELECT json_extract(evidence_json,'$.basis') FROM runtime_asset").fetchone()[0])
+            self.assertEqual("complete", download_tasks.stored_for_anime(db, self.anime_id)[0]["state"])
+        with mock.patch.dict("os.environ", {"ANM_STATE_DIR": str(Path(self.temp.name) / "state")}):
+            self.assertEqual(1, len(background.for_catalog(self.db_path).pending('library-audit:')))
         items = playback.collect_items(self.db_path, self.anime_id, self.config, cached_only=True)
         self.assertEqual(1, len(items))
         self.assertEqual(1, items[0].episode)
@@ -156,7 +227,8 @@ class RuntimeCatalogTests(unittest.TestCase):
         with mock.patch.object(runtime_catalog.sqlite3, "connect", side_effect=tracked):
             with self.assertRaisesRegex(RuntimeError, "operational catalog is not migrated"):
                 runtime_catalog.sync_overlay(self.db_path, Path(self.temp.name) / "empty-runtime.sqlite3")
-        self.assertEqual(2, len(opened))
+        # A shared migration journal may add a read-only lease connection.
+        self.assertGreaterEqual(len(opened),2)
         self.assertTrue(all(db.closed for db in opened))
 
     def test_verified_torrent_and_stopped_preview_plan(self) -> None:
@@ -169,6 +241,7 @@ class RuntimeCatalogTests(unittest.TestCase):
         self.assertFalse(plan["approved"])
         self.assertEqual("preview", plan["state"])
         self.assertEqual("create", plan["jobs"][0]["operation"])
+        self.assertEqual([self.anime_id], plan["jobs"][0]["animeIds"])
         self.assertEqual("NoSubfolder", plan["jobs"][0]["contentLayout"])
         self.assertEqual(str(self.target).replace(str(self.config["deployment"]["libraryUncRoot"]), self.config["deployment"]["qbtLibraryRoot"]).replace("\\", "/"), plan["jobs"][0]["savePath"])
 
@@ -208,6 +281,7 @@ class RuntimeCatalogTests(unittest.TestCase):
             self.assertEqual(self.info_hash, runtime_catalog.torrents_for_anime(db, logical_id, self.config)[0]["infoHash"])
         plan = runtime_catalog.create_plan(self.db_path, self.config, {"animeIds": [logical_id]})
         self.assertEqual(self.info_hash, plan["jobs"][0]["infoHash"])
+        self.assertEqual([logical_id], plan["jobs"][0]["animeIds"])
         self.assertEqual(str(self.target).replace(str(self.config["deployment"]["libraryUncRoot"]), self.config["deployment"]["qbtLibraryRoot"]).replace("\\", "/"), plan["jobs"][0]["savePath"])
 
     def test_single_work_manifest_does_not_require_redundant_file_map(self) -> None:
@@ -348,7 +422,7 @@ class RuntimeCatalogTests(unittest.TestCase):
             db.row_factory = sqlite3.Row
             target = db.execute("SELECT target_unc FROM runtime_work").fetchone()[0]
             db.execute("UPDATE runtime_work SET library_state='existing',origin='managed_submission'")
-            db.execute("INSERT INTO runtime_submission VALUES(?,?,?,?,?,?,?)", (self.info_hash, target, "anm", '["anm"]', "stoppedUP", stamp, 1))
+            db.execute("INSERT INTO runtime_submission VALUES(?,?,?,?,?,?,?,'unchecked')", (self.info_hash, target, "anm", '["anm"]', "stoppedUP", stamp, 1))
             db.execute("INSERT INTO runtime_asset VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (1, target + "/Episode 01.mkv", target, 1000, None, None, self.info_hash, 0, "work.torrent", "current", "{}", stamp))
             db.commit()
             status = runtime_catalog.library_status(db, self.anime_id)

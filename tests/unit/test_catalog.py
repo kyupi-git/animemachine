@@ -23,6 +23,22 @@ DB = Path(__file__).resolve().parents[1] / "fixtures" / "anime-catalog.sqlite3"
 
 
 class CatalogTests(unittest.TestCase):
+    @classmethod
+    def _prepare_fixture(cls):
+        # Query helpers migrate old catalogs. Exercise that upgrade on a copy,
+        # never on the shared, version-controlled upgrade fixture itself.
+        cls.catalog_temporary=tempfile.TemporaryDirectory()
+        source=DB
+        path=Path(cls.catalog_temporary.name)/'catalog.sqlite3'
+        shutil.copyfile(source,path)
+        cls.catalog_fixture=mock.patch(__name__+'.DB',path)
+        cls.catalog_fixture.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.catalog_fixture.stop()
+        cls.catalog_temporary.cleanup()
+
     def test_live_wal_catalog_publication_keeps_readers_and_later_writes_consistent(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'catalog.sqlite3'
@@ -53,6 +69,7 @@ class CatalogTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cls._prepare_fixture()
         if not DB.exists():
             raise unittest.SkipTest("build the sample database first")
 
@@ -160,6 +177,25 @@ class CatalogTests(unittest.TestCase):
         self.assertTrue(result["recentEpisodeSortAvailable"])
         self.assertFalse(result["aniRssAvailable"])
         self.assertEqual("recent_episode", result["effectiveSort"])
+
+    def test_recent_visibility_reclassifies_changed_archive_aliases_without_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'catalog.sqlite3'
+            shutil.copyfile(DB, path)
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute("""INSERT INTO anime_work(id,bgm_id,title_ja,start_month,directory_date,
+                    original_language,media_code,source_url,fetched_at)
+                    VALUES(99990,999900,'テスト原題','2026-10','2026_10','ja','tv','test','now')""")
+            def visible():
+                return {row['id'] for row in catalog.query_catalog(
+                    path, {'sort': ['recent_episode'], 'limit': ['all']})['items']}
+            self.assertNotIn(99990, visible())
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute("INSERT INTO anime_title VALUES(99990,'zh-Hans','测试译名','alias','bangumi-archive')")
+            self.assertIn(99990, visible())
+            with contextlib.closing(sqlite3.connect(path)) as db, db:
+                db.execute('DELETE FROM anime_title WHERE anime_id=99990')
+            self.assertNotIn(99990, visible())
 
     def test_detail_episode_progress_distinguishes_current_from_known_total(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1262,7 +1298,7 @@ class CatalogTests(unittest.TestCase):
                     'http-media',?,'HTTP Media',NULL,1,'follow',2,12,NULL,'enabled','now','now',0,NULL,'{}')""", (anime_id,))
                 db.execute("""INSERT INTO ani_rss_media VALUES(
                     'http-media',?,'/remote/E02.mkv',2,'E02','E02.mkv',1234,'mkv','now')""", (anime_id,))
-                db.execute("""INSERT INTO ani_rss_state VALUES(
+                db.execute("""INSERT INTO ani_rss_state(singleton,endpoint,version,connection_state,configured_mode,effective_mode,last_attempt_at,last_success_at,last_error,successful_generation,credential_fingerprint) VALUES(
                     1,'http://127.0.0.1:7789','test','ready','prefer','prefer','now','now',NULL,1,?)""",
                     (ani_rss._credential_fingerprint("test-key", "http://127.0.0.1:7789"),))
             config = json.loads(Path(catalog.EXAMPLE_CONFIG).read_text(encoding="utf-8"))
@@ -1290,7 +1326,7 @@ class CatalogTests(unittest.TestCase):
                     'http-media-card',?,'HTTP Media',NULL,1,'follow',2,12,NULL,'enabled','now','now',0,NULL,'{}')""", (anime_id,))
                 db.execute("""INSERT INTO ani_rss_media VALUES(
                     'http-media-card',?,'/remote/E02.mkv',2,'E02','E02.mkv',1234,'mkv','now')""", (anime_id,))
-                db.execute("""INSERT INTO ani_rss_state VALUES(
+                db.execute("""INSERT INTO ani_rss_state(singleton,endpoint,version,connection_state,configured_mode,effective_mode,last_attempt_at,last_success_at,last_error,successful_generation,credential_fingerprint) VALUES(
                     1,'http://127.0.0.1:7789','test','ready','prefer','prefer','now','now',NULL,1,?)""",
                     (ani_rss._credential_fingerprint("test-key", "http://127.0.0.1:7789"),))
             config = json.loads(Path(catalog.EXAMPLE_CONFIG).read_text(encoding="utf-8"))
@@ -1312,7 +1348,7 @@ class CatalogTests(unittest.TestCase):
                     'stale-http-media',?,'Stale HTTP Media',NULL,1,'follow',2,12,NULL,'enabled','now','now',0,NULL,'{}')""", (anime_id,))
                 db.execute("""INSERT INTO ani_rss_media VALUES(
                     'stale-http-media',?,'/remote/E02.mkv',2,'E02','E02.mkv',1234,'mkv','now')""", (anime_id,))
-                db.execute("""INSERT INTO ani_rss_state VALUES(
+                db.execute("""INSERT INTO ani_rss_state(singleton,endpoint,version,connection_state,configured_mode,effective_mode,last_attempt_at,last_success_at,last_error,successful_generation,credential_fingerprint) VALUES(
                     1,'http://127.0.0.1:7789','test','error','prefer','manual','now','now','RuntimeError: unavailable',1,?)""",
                     (ani_rss._credential_fingerprint("test-key", "http://127.0.0.1:7789"),))
             config = json.loads(Path(catalog.EXAMPLE_CONFIG).read_text(encoding="utf-8"))
@@ -1337,7 +1373,7 @@ class CatalogTests(unittest.TestCase):
                 anime_id = int(db.execute("SELECT id FROM anime_work ORDER BY id LIMIT 1").fetchone()[0])
                 db.execute("""INSERT INTO ani_rss_subscription VALUES(
                     'availability-test',?,'Availability',NULL,1,'follow',1,12,NULL,'enabled','now','now',0,NULL,'{}')""", (anime_id,))
-                db.execute("""INSERT INTO ani_rss_state VALUES(
+                db.execute("""INSERT INTO ani_rss_state(singleton,endpoint,version,connection_state,configured_mode,effective_mode,last_attempt_at,last_success_at,last_error,successful_generation,credential_fingerprint) VALUES(
                     1,'http://127.0.0.1:7789','test','ready','prefer','prefer','now','now',NULL,1,?)""",
                     (ani_rss._credential_fingerprint("test-key", "http://127.0.0.1:7789"),))
             config = json.loads(Path(catalog.EXAMPLE_CONFIG).read_text(encoding="utf-8"))

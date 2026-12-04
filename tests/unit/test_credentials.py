@@ -9,6 +9,14 @@ from animemachine.config import credentials
 
 
 class CredentialStoreTests(unittest.TestCase):
+    def test_publish_failure_never_closes_a_descriptor_already_owned_by_stream(self):
+        with tempfile.TemporaryDirectory() as directory, self._clean_environment(), mock.patch.object(
+                credentials, '_restrict_permissions'), mock.patch.object(
+                Path, 'replace', side_effect=OSError('publish failed')), mock.patch.object(credentials.os, 'close') as close:
+            with self.assertRaisesRegex(OSError, 'publish failed'):
+                credentials.store('ANM_ANI_RSS_API_KEY', 'test-key', Path(directory))
+            close.assert_not_called()
+
     def setUp(self):
         credentials._STATE_LOADED.clear()
 
@@ -62,13 +70,25 @@ class CredentialStoreTests(unittest.TestCase):
             credential_directory = Path(directory)
             with mock.patch.object(credentials.os, "name", "nt"), \
                     mock.patch.dict(os.environ, {"USERNAME": "anm", "USERDOMAIN": "HOST"}, clear=False), \
+                    mock.patch.object(credentials, '_windows_principal', return_value='*S-1-5-21-1005'), \
                     mock.patch.object(credentials.subprocess, "run") as run:
                 credentials._restrict_permissions(credential_directory, directory=True)
         arguments = run.call_args.args[0]
-        self.assertIn("HOST\\anm:(OI)(CI)F", arguments)
+        self.assertIn("*S-1-5-21-1005:(OI)(CI)F", arguments)
         self.assertIn("*S-1-5-18:(OI)(CI)F", arguments)
         self.assertIn("/inheritance:r", arguments)
         self.assertIn("/grant:r", arguments)
+
+    def test_actual_windows_identity_is_used_instead_of_inherited_username(self):
+        with mock.patch.dict(os.environ,{'USERNAME':'different-account'}), \
+             mock.patch.object(credentials.subprocess,'run') as run:
+            run.return_value.stdout=b'"HOST\\running-account","S-1-5-21-1005"\r\n'
+            self.assertEqual('*S-1-5-21-1005',credentials._windows_principal())
+            run.assert_called_once()
+        with mock.patch.object(credentials.subprocess,'run') as run:
+            run.return_value.stdout=b'invalid output'
+            with self.assertRaisesRegex(OSError,'identity_unavailable'):
+                credentials._windows_principal()
 
     def test_subtitle_credentials_use_the_same_durable_store(self):
         with tempfile.TemporaryDirectory() as directory, self._clean_environment():

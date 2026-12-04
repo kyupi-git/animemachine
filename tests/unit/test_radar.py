@@ -34,6 +34,24 @@ def synthetic_archive(path, count=5):
 
 
 class RadarTests(unittest.TestCase):
+    def test_explicit_adult_tags_are_normalized_before_radar_selection(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            db.executemany("INSERT OR IGNORE INTO anime_tag(anime_id,tag) VALUES(?,?)",[(1,'Ｒ１８'),(2,' NSFW ')])
+        self.assertEqual({3,4,5},{row['id'] for row in self.query()['items']})
+
+    def test_long_running_view_includes_unfollowed_series_and_keeps_hiding(self):
+        with contextlib.closing(sqlite3.connect(self.db_path)) as db, db:
+            db.execute("UPDATE anime_work SET episode_count=100,start_month='2000-01',raw_date='2000-01-01' WHERE id IN (1,2,3)")
+            db.execute("UPDATE anime_work SET media_code='movie' WHERE id=3")
+            db.execute("UPDATE anime_work SET episode_count=1000,is_nsfw=1 WHERE id=4")
+        result = self.query(continuing=['1'])
+        self.assertEqual({1,2},{row['id'] for row in result['items']})
+        self.assertTrue(all(row['continuing'] for row in result['items']))
+        with mock.patch.object(ani_rss, 'state', return_value=self.ready):
+            hidden = service.query_catalog(self.db_path, {'radar':['1'],'continuing':['1'],'limit':['all']},
+                                           self.config, hidden_bgm_ids=[1])
+        self.assertEqual([2],[row['id'] for row in hidden['items']])
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

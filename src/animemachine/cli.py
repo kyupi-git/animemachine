@@ -381,25 +381,7 @@ def _read_bootstrap_credentials(path: Path) -> tuple[str, str] | None:
 
 
 def _restrict_credential_permissions(path: Path) -> None:
-    if os.name != "nt":
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
-        return
-    username = os.getenv("USERNAME", "").strip()
-    domain = os.getenv("USERDOMAIN", "").strip()
-    principal = f"{domain}\\{username}" if domain and username else username
-    if not principal:
-        print(f"[security] warning: unable to determine the Windows account for {path}", file=sys.stderr)
-        return
-    try:
-        result = subprocess.run(
-            ["icacls.exe", str(path), "/inheritance:r", "/grant:r", f"{principal}:F", "*S-1-5-18:F", "/Q"],
-            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
-        )
-    except (OSError, subprocess.SubprocessError):
-        result = None
-    if result is None or result.returncode != 0:
-        print(f"[security] warning: unable to restrict credential file permissions: {path}", file=sys.stderr)
+    credential_store._restrict_permissions(path)
 
 
 def _write_bootstrap_credentials(path: Path, username: str, password: str) -> None:
@@ -656,6 +638,7 @@ def sync_runtime(*, scan_pool: bool = True, sync_ani_rss: bool = True) -> dict[s
         DB, current_config,
         progress=lambda stats: sync_status("library_audit", details=stats),
         commit_every=int(performance.get("libraryCommitEvery", 100)),
+        force=False, verify_hashes=False,
     )
     result["metadataRepairQueued"] = metadata_repair.enqueue(DB)
     sync_status("ready", state="complete", details={"runtime": result.get("overlay", {})})

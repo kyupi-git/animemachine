@@ -252,7 +252,9 @@ def _drop_privileges(arguments: list[str]) -> None:
         try:
             path.mkdir(parents=True, exist_ok=True)
             stat = path.stat()
-            if stat.st_uid != uid or stat.st_gid != gid:
+            # A matching owner already has the intended access. Preserve a
+            # NAS share's existing group and ACL when only its group differs.
+            if stat.st_uid != uid:
                 os.chown(path, uid, gid)
         except OSError as exc:
             print(f"Warning: unable to prepare writable path {path}: {exc}", file=sys.stderr, flush=True)

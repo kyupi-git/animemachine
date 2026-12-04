@@ -9,6 +9,68 @@ from animemachine.library import external as external_library
 
 
 class ExternalLibraryTests(unittest.TestCase):
+    def test_original_title_with_english_branding_uses_exact_catalog_identity(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);database=root/'catalog.sqlite3';library=root/'Library'
+            folder=library/'『2006_01』『半分の月がのぼる空 looking up at the half-moon』';folder.mkdir(parents=True)
+            (folder/'[VCB-Studio] Hanbun no Tsuki ga Noboru Sora [01][Hi10p_576p].mkv').write_bytes(b'media')
+            with contextlib.closing(sqlite3.connect(database)) as db,db:
+                db.executescript('''CREATE TABLE anime_work(id INTEGER PRIMARY KEY,title_ja TEXT,title_zh_hans TEXT,title_en TEXT,start_month TEXT,media_code TEXT);
+                    CREATE TABLE anime_title(anime_id INTEGER,title TEXT);
+                    INSERT INTO anime_work VALUES(1,'半分の月がのぼる空',NULL,NULL,'2006-01','tv');''')
+            config={'deployment':{'libraryUncRoot':str(library)}}
+            result=external_library.scan(database,[external_library.local_source(config)],config=config)
+            self.assertEqual(1,result['verified'])
+            self.assertTrue(folder.is_dir())
+
+    def test_explicit_filename_conflicting_with_parent_title_requires_review(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root=Path(raw);database=root/'catalog.sqlite3';library=root/'Library'
+            folder=library/'『2011_04』『涼宮ハルヒちゃんの憂鬱』';folder.mkdir(parents=True)
+            (folder/'[CASO][Nyoron_Churuya_san][GB_BIG5][01][DVDRIP][x264_AAC].mkv').write_bytes(b'media')
+            (folder/'[CASO][Suzumiya_Haruhi_chan_no_Yuuutsu][01][DVDRIP].mkv').write_bytes(b'media')
+            generic=library/'Disc 1';generic.mkdir()
+            (generic/'[CASO] Nyoron_Churuya_san - 02.mkv').write_bytes(b'media')
+            with contextlib.closing(sqlite3.connect(database)) as db,db:
+                db.executescript('''CREATE TABLE anime_work(id INTEGER PRIMARY KEY,title_ja TEXT,title_zh_hans TEXT,title_en TEXT,start_month TEXT,media_code TEXT);
+                    CREATE TABLE anime_title(anime_id INTEGER,title TEXT);
+                    INSERT INTO anime_work VALUES(1,'涼宮ハルヒちゃんの憂鬱',NULL,'Suzumiya Haruhi chan no Yuuutsu','2009-02','web');
+                    INSERT INTO anime_work VALUES(2,'にょろーん☆ちゅるやさん',NULL,'Nyoron Churuya san','2009-02','web');
+                    INSERT INTO anime_work VALUES(3,'CASO',NULL,NULL,'2009-02','web');''')
+            config={'deployment':{'libraryUncRoot':str(library)}}
+            result=external_library.scan(database,[external_library.local_source(config)],config=config)
+            self.assertEqual(1,result['ambiguous'])
+            self.assertEqual(2,result['verified'])
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                rows={Path(path).name:(identity,state) for path,identity,state in db.execute('SELECT absolute_path,anime_id,match_state FROM external_media_file')}
+            self.assertEqual((None,'ambiguous'),rows['[CASO][Nyoron_Churuya_san][GB_BIG5][01][DVDRIP][x264_AAC].mkv'])
+            self.assertEqual((1,'verified'),rows['[CASO][Suzumiya_Haruhi_chan_no_Yuuutsu][01][DVDRIP].mkv'])
+            self.assertEqual((2,'verified'),rows['[CASO] Nyoron_Churuya_san - 02.mkv'])
+
+    def test_scanner_handoff_preserves_last_known_good_source_and_files(self):
+        from animemachine.library.inventory import ScanDeferred
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            database = root / 'catalog.sqlite3'
+            media = root / 'Library'
+            media.mkdir()
+            (media / 'Goal Show - 01.mkv').write_bytes(b'media')
+            with contextlib.closing(sqlite3.connect(database)) as db, db:
+                db.executescript('''CREATE TABLE anime_work(id INTEGER PRIMARY KEY,title_ja TEXT,title_zh_hans TEXT,
+                    title_en TEXT,start_month TEXT,media_code TEXT); CREATE TABLE anime_title(anime_id INTEGER,title TEXT);
+                    INSERT INTO anime_work VALUES(1,'Goal Show',NULL,NULL,'2008-01','tv');''')
+            source = external_library.local_source({'deployment': {'libraryUncRoot': str(media)}})
+            external_library.scan(database, [source], force=True)
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                before = db.execute('SELECT * FROM external_media_file').fetchall()
+            with mock.patch.object(external_library, '_media_records', side_effect=ScanDeferred('handoff')):
+                result = external_library.scan(database, [source], force=True)
+            self.assertEqual(1, result['deferred'])
+            self.assertEqual(0, result['unavailable'])
+            with contextlib.closing(sqlite3.connect(database)) as db:
+                self.assertEqual(before, db.execute('SELECT * FROM external_media_file').fetchall())
+                self.assertEqual('ready', db.execute('SELECT scan_state FROM external_library_source').fetchone()[0])
+
     def test_filesystem_scan_does_not_hold_catalog_writer_and_supports_generic_local_structure(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -21,18 +83,19 @@ class ExternalLibraryTests(unittest.TestCase):
                 db.executescript('CREATE TABLE anime_work(id INTEGER PRIMARY KEY,title_ja TEXT,title_zh_hans TEXT,title_en TEXT,start_month TEXT,media_code TEXT); CREATE TABLE anime_title(anime_id INTEGER,title TEXT); CREATE TABLE concurrent_write(value INTEGER);')
                 db.execute("INSERT INTO anime_work VALUES(1,'Example Show',NULL,NULL,'2008-01','tv')")
                 db.execute("INSERT INTO anime_title VALUES(1,'Example Show')")
-            original = external_library._media_files
-            def files(path):
-                for item in original(path):
+            original = external_library._media_records
+            def files(path, *args, **kwargs):
+                for item in original(path, *args, **kwargs):
                     with contextlib.closing(sqlite3.connect(database, timeout=.1)) as other, other:
                         other.execute('INSERT INTO concurrent_write VALUES(1)')
                     yield item
             source = external_library.local_source({'deployment': {'libraryUncRoot': str(root / 'media')}})
-            with mock.patch.object(external_library, '_media_files', side_effect=files):
+            with mock.patch.object(external_library, '_media_records', side_effect=files):
                 result = external_library.scan(database, [source])
             self.assertEqual(1, result['verified'])
             with contextlib.closing(sqlite3.connect(database)) as db:
                 self.assertEqual('existing', external_library.status(db, 1)['state'])
+                self.assertEqual(1, db.execute('SELECT count(*) FROM concurrent_write').fetchone()[0])
 
     def test_catalog_named_folders_retain_year_and_remap_older_unmatched_records(self):
         with tempfile.TemporaryDirectory() as raw:

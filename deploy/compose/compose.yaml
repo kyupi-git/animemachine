@@ -6,7 +6,7 @@ services:
     depends_on:
       animemachine:
         condition: service_healthy
-    image: ${QBITTORRENT_IMAGE:-lscr.io/linuxserver/qbittorrent:5.2.3}
+    image: ${QBITTORRENT_IMAGE:-lscr.io/linuxserver/qbittorrent:5.3.1}
     restart: unless-stopped
     environment:
       PUID: ${PUID:-1000}
@@ -31,7 +31,7 @@ services:
         condition: service_healthy
       qbittorrent:
         condition: service_started
-    image: ${ANI_RSS_IMAGE:-ghcr.io/wushuo894/ani-rss:v3.2.53}
+    image: ${ANI_RSS_IMAGE:-ghcr.io/wushuo894/ani-rss:v3.3.3}
     restart: unless-stopped
     environment:
       PUID: ${PUID:-1000}
@@ -54,7 +54,7 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 6
-    image: ${ANM_IMAGE:-ghcr.io/kyupi-git/animemachine:0.5.2}
+    image: ${ANM_IMAGE:-ghcr.io/kyupi-git/animemachine:0.6.0}
     restart: unless-stopped
     init: true
     environment:
@@ -115,7 +115,7 @@ services:
     depends_on:
       animemachine:
         condition: service_healthy
-    image: ${TORRENT_COLLECTOR_IMAGE:-ghcr.io/kyupi-git/animemachine:0.5.2}
+    image: ${TORRENT_COLLECTOR_IMAGE:-ghcr.io/kyupi-git/animemachine:0.6.0}
     restart: unless-stopped
     init: true
     environment:
@@ -135,7 +135,7 @@ services:
       FULL_HISTORY_PAGES_PER_SOURCE_PER_CYCLE: "${TORRENT_COLLECTOR_FULL_HISTORY_PAGES_PER_CYCLE:-10}"
       HISTORY_PAGES_PER_JOB_PER_CYCLE: "${TORRENT_COLLECTOR_HISTORY_PAGES_PER_JOB_PER_CYCLE:-5}"
       HISTORY_JOBS_PER_CYCLE: "${TORRENT_COLLECTOR_HISTORY_JOBS_PER_CYCLE:-10}"
-      HISTORY_PAGE_DELAY_SECONDS: "${TORRENT_COLLECTOR_PAGE_DELAY_SECONDS:-1.5}"
+      HISTORY_PAGE_DELAY_SECONDS: "${TORRENT_COLLECTOR_PAGE_DELAY_SECONDS:-3}"
       HISTORY_RETRY_SECONDS: "${TORRENT_COLLECTOR_HISTORY_RETRY_SECONDS:-60}"
       REQUEST_TIMEOUT_SECONDS: "${TORRENT_COLLECTOR_REQUEST_TIMEOUT_SECONDS:-60}"
       HTTP_MAX_RETRIES: "${TORRENT_COLLECTOR_HTTP_MAX_RETRIES:-5}"

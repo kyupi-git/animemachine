@@ -53,13 +53,14 @@ class CliBootstrapTests(unittest.TestCase):
             target = Path(raw) / "initial-admin.txt"
             with mock.patch.object(anm_cli.os, "name", "nt"), \
                  mock.patch.dict(os.environ, {"USERNAME": "tester", "USERDOMAIN": "WORKGROUP"}, clear=False), \
+                 mock.patch.object(anm_cli.credential_store, '_windows_principal', return_value='*S-1-5-21-1005'), \
                  mock.patch.object(anm_cli.subprocess, "run") as run:
                 run.return_value.returncode = 0
                 anm_cli._write_bootstrap_credentials(target, "admin", "unit-test-password")
             args = run.call_args.args[0]
             self.assertEqual("icacls.exe", args[0])
             self.assertIn("/inheritance:r", args)
-            self.assertIn("WORKGROUP\\tester:F", args)
+            self.assertIn("*S-1-5-21-1005:F", args)
             self.assertIn("*S-1-5-18:F", args)
 
     def test_initial_credentials_do_not_publish_access_address_before_readiness(self):

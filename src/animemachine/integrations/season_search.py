@@ -12,6 +12,7 @@ from typing import Any, Callable
 import httpx
 
 from . import ani_rss
+from ..background import add_months
 
 SEARCH_ATTEMPTS = 2
 RETRY_SECONDS = 2.0
@@ -22,10 +23,7 @@ def movie_search_candidates(db_path: Path, query: Callable[..., dict[str, Any]],
                             config: dict[str, Any], language: str, *, today: dt.date | None = None) -> list[dict[str, Any]]:
     """Add recent premieres to discovery, without putting unverified films in radar."""
     today = today or dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).date()
-    try:
-        first = today.replace(year=today.year - 1)
-    except ValueError:  # February 29.
-        first = today.replace(year=today.year - 1, day=28)
+    first = add_months(today,-36)
     rows = query(db_path, {"radar": ["1"], "media_type": ["movie"], "sort": ["premiere"],
                           "limit": ["all"], "start_from": [first.strftime("%Y-%m")],
                           "start_to": [today.strftime("%Y-%m")], "language": [language]}, config)["items"]
@@ -35,12 +33,12 @@ def movie_search_candidates(db_path: Path, query: Callable[..., dict[str, Any]],
             continue
         try:
             premiered = dt.date.fromisoformat(str(row.get("raw_date")))
-            within_year = first <= premiered <= today
+            within_observation = first <= premiered <= today
         except ValueError:
             month = str(row.get("start_month") or "")
-            within_year = (ani_rss._month_index(month) is not None
+            within_observation = (ani_rss._month_index(month) is not None
                            and first.strftime("%Y-%m") <= month <= today.strftime("%Y-%m"))
-        if within_year:
+        if within_observation:
             candidates.append(row)
     return candidates
 
@@ -79,7 +77,7 @@ class SeasonSearch:
         with self.lock:
             self._save({**self._status, **values, "updatedAt": dt.datetime.now(dt.timezone.utc).isoformat()})
 
-    def start(self, start: str, end: str, language: str, *, synchronize: bool = False) -> bool:
+    def start(self, start: str, end: str, language: str, *, synchronize: bool = False,continuing: bool=False) -> bool:
         if not all(re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value) for value in (start, end)):
             raise ValueError("invalid season dates")
         first = int(start[:4]) * 12 + int(start[5:])
@@ -94,22 +92,22 @@ class SeasonSearch:
                 return False
             resume = (self._status.get("state") in {"interrupted", "failed", "complete"}
                       and self._status.get("from") == start and self._status.get("to") == end
-                      and bool(self._status.get("synchronize")) == synchronize)
+                      and bool(self._status.get("synchronize")) == synchronize and bool(self._status.get('continuing'))==continuing)
             if self._status.get("state") == "complete" and not self._status.get("failedIds"):
                 resume = False
             failures = set(self._status.get("failedIds", [])) if resume else set()
             completed = [value for value in self._status.get("completedIds", []) if value not in failures] if resume else []
             self._save({"state": "running", "stateVersion": STATE_VERSION, "from": start, "to": end, "done": len(completed),
-                        "synchronize": synchronize, "phase": "sync" if synchronize else "search",
+                        "synchronize": synchronize,'continuing':continuing, "phase": "sync" if synchronize else "search",
                         "total": 0, "failed": 0, "failedIds": [], "failures": [],
                         "completedIds": completed, "currentAnimeId": None, "error": None})
         self.stop.clear()
-        self.thread = threading.Thread(target=self._run, args=(start, end, language, config, synchronize),
+        self.thread = threading.Thread(target=self._run, args=(start, end, language, config, synchronize,continuing),
                                        daemon=True, name="anm-season-search")
         self.thread.start()
         return True
 
-    def _run(self, start: str, end: str, language: str, config: dict[str, Any], synchronize: bool = False) -> None:
+    def _run(self, start: str, end: str, language: str, config: dict[str, Any], synchronize: bool = False,continuing: bool=False) -> None:
         try:
             if synchronize:
                 with self.operation():
@@ -122,8 +120,10 @@ class SeasonSearch:
                 self._set(phase="search", syncResult=result)
             params = {"radar": ["1"], "sort": ["recent_episode"], "limit": ["all"],
                       "start_from": [start], "start_to": [end], "language": [language]}
+            if continuing:
+                params['continuing']=['1']
             rows = self.query(self.db_path, params, config)["items"]
-            candidates = movie_search_candidates(self.db_path, self.query, config, language)
+            candidates = [] if continuing else movie_search_candidates(self.db_path, self.query, config, language)
             # Keep the visible season first, then discover delayed movie releases.
             rows = list({int(row["id"]): row for row in [*rows, *candidates]}.values())
             with self.lock:

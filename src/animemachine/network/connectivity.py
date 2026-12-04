@@ -130,6 +130,17 @@ def failure_learning_allowed() -> bool:
     return not outage_suspected()
 
 
+def probe_due(last_probe: float, *, now: float | None = None) -> bool:
+    """Healthy business traffic replaces periodic canaries; failures stay observable."""
+    stamp = time.monotonic() if now is None else float(now)
+    with _LOCK:
+        if not last_probe and not _LAST_ONLINE_AT:
+            return True
+        if _FAILED_SINCE is not None or _OFFLINE:
+            return stamp-last_probe >= 60
+        return stamp-max(last_probe,_LAST_ONLINE_AT) >= 600
+
+
 def is_offline() -> bool:
     with _LOCK:
         return bool(_OFFLINE or _FORCED_OFFLINE)

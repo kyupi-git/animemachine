@@ -13,7 +13,7 @@ AnimeMachine is an anime library manager with Chinese, English, and Japanese int
 ## Features
 
 - **Seasonal subscriptions**: view premiere dates and episode progress in Release radar, search seasonal resources, and select a release group for an Ani-RSS subscription.
-- **Collection management**: identify existing media, compare Torrent releases with local files, and create plans to fill gaps. Organize folders by work and series.
+- **Collection management**: identify existing media, compare editions of the same title, preview file organization, and plan downloads to fill gaps.
 - **Title search**: filter by year, format, studio, theme, or collection status, and search by Chinese, English, or Japanese names.
 - **Series relationships**: view prequels, sequels, movies, and side stories in the relationship graph.
 - **Playback and subtitles**: send playlists to VLC, PotPlayer, or another player, keep episode records per account, and continue this season’s TV titles together. PotPlayer can save playback positions and resume automatically. External subtitles are supported.
@@ -28,6 +28,10 @@ Click **Continue watching** in Release radar to select subscribed TV titles with
 ![Actual playback in PotPlayer, with several seasonal titles in the playlist sidebar](docs/images/potplayer-weekly.en.png)
 
 Title details and the radar share your viewing records, which you can correct at any time. See [Continue watching and playback](docs/guide.en.md#daily-use) for the steps.
+
+## Organize an existing collection
+
+Open **Settings → General → Library** to scan existing files. Use **Review matches and editions** to check title matches, episode numbers, and editions. **Organize folders** previews where each file will go before you move or copy it. See [Daily management](docs/manual/en/manage.md#organize-local-folders) for the steps.
 
 ## Explore a series
 

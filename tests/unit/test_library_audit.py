@@ -71,7 +71,7 @@ class LibraryAuditTests(unittest.TestCase):
                 db.execute("INSERT INTO anime_work VALUES(1)")
                 runtime.migrate_overlay(db)
                 db.execute("INSERT INTO runtime_work(private_work_id,anime_id,target_unc,directory_name,official_title,date_code,library_state,scope_state,relation_state,origin,mapping_method,evidence_json,updated_at) VALUES(1,1,?,'work','work','2026_10','existing','active','standalone','managed_submission','test','{}','now')", (str(owner),))
-                db.execute("INSERT INTO runtime_submission VALUES('test','path','test','[]','completed','now',1)")
+                db.execute("INSERT INTO runtime_submission VALUES('test','path','test','[]','completed','now',1,'unchecked')")
             expected = [library_audit._signature("Episode 01.mkv", 1000, "main_video")]
             progress = []
             with mock.patch.object(runtime, "torrents_for_anime", return_value=[{"infoHash": "test", "eligible": True}]), mock.patch.object(library_audit, "_expected", return_value=expected):

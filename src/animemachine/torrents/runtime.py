@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS runtime_torrent_work(
   role TEXT NOT NULL,priority_rank INTEGER,ranking_key_json TEXT,evidence_json TEXT NOT NULL,
   PRIMARY KEY(info_hash,private_work_id)
 );
+CREATE TABLE IF NOT EXISTS runtime_search_candidate(
+  bgm_id INTEGER NOT NULL, owner_bgm_id INTEGER NOT NULL, info_hash TEXT NOT NULL,
+  PRIMARY KEY(bgm_id,info_hash)
+);
+CREATE INDEX IF NOT EXISTS ix_search_candidate_owner ON runtime_search_candidate(owner_bgm_id,info_hash);
 CREATE TABLE IF NOT EXISTS runtime_torrent_file(
   info_hash TEXT NOT NULL REFERENCES runtime_torrent(info_hash) ON DELETE CASCADE,
   file_index INTEGER NOT NULL,source_path TEXT NOT NULL,length INTEGER NOT NULL,file_kind TEXT NOT NULL,
@@ -81,7 +86,8 @@ CREATE TABLE IF NOT EXISTS runtime_torrent_summary(
 );
 CREATE TABLE IF NOT EXISTS runtime_submission(
   info_hash TEXT PRIMARY KEY,qbt_save_path TEXT NOT NULL,category TEXT NOT NULL,tags_json TEXT NOT NULL,
-  qbt_state TEXT NOT NULL,verified_at TEXT NOT NULL,plan_revision INTEGER NOT NULL
+  qbt_state TEXT NOT NULL,verified_at TEXT NOT NULL,plan_revision INTEGER NOT NULL,
+  delivery_state TEXT NOT NULL DEFAULT 'unchecked'
 );
 CREATE TABLE IF NOT EXISTS runtime_watch(
   watch_id INTEGER PRIMARY KEY AUTOINCREMENT,anime_id INTEGER NOT NULL REFERENCES anime_work(id) ON DELETE CASCADE,
@@ -160,6 +166,8 @@ def file_kind(path: str) -> str:
 def migrate_overlay(db: sqlite3.Connection) -> None:
     from ..library import inventory
     db.executescript(OVERLAY_SCHEMA)
+    if "delivery_state" not in {row[1] for row in db.execute("PRAGMA table_info(runtime_submission)")}:
+        db.execute("ALTER TABLE runtime_submission ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'unchecked'")
     inventory.migrate(db)
     columns = {row[1] for row in db.execute("PRAGMA table_info(runtime_torrent)")}
     for name, declaration in {"release_unit": "TEXT NOT NULL DEFAULT 'unknown'", "volume_sequence_json": "TEXT NOT NULL DEFAULT '[]'", "episode_sequence_json": "TEXT NOT NULL DEFAULT '[]'"}.items():
@@ -197,10 +205,12 @@ def ensure_completion_watch(db: sqlite3.Connection, info_hash: str) -> int:
     return len(anime_ids)
 
 
-def refresh_watch_matches(db: sqlite3.Connection) -> int:
+def refresh_watch_matches(db: sqlite3.Connection, *, anime_id: int | None = None) -> int:
     """Match later pool items only when every release fingerprint field agrees."""
     stamp = utcnow(); inserted = 0
-    watches = db.execute("SELECT * FROM runtime_watch WHERE state='active'").fetchall()
+    watches = db.execute("SELECT * FROM runtime_watch WHERE state='active'" +
+                         (" AND anime_id=?" if anime_id is not None else ""),
+                         (anime_id,) if anime_id is not None else ()).fetchall()
     for watch in watches:
         rows = db.execute("""SELECT DISTINCT t.* FROM runtime_torrent t JOIN runtime_torrent_work tw USING(info_hash)
           WHERE tw.anime_id=? AND t.info_hash<>? AND t.release_unit=?
@@ -348,18 +358,197 @@ def _work_state_signal(db: sqlite3.Connection) -> str:
     invalidate the overlay instead of indefinitely reusing stale library data.
     """
     digest = hashlib.sha256()
-    for work_id, library_state, scope_state in db.execute(
-            "SELECT work_id,library_state,scope_state FROM anime_work ORDER BY work_id"):
-        digest.update(f"{int(work_id)}\0{library_state or ''}\0{scope_state or ''}\n".encode("utf-8"))
+    for row in db.execute(
+            "SELECT work_id,library_state,scope_state,target_unc,directory_name,series_unc FROM anime_work ORDER BY work_id"):
+        digest.update(json.dumps(tuple(row),ensure_ascii=False,separators=(',',':')).encode('utf-8'))
     return digest.hexdigest()
 
 
 def sync_overlay(metadata_db: Path, runtime_db: Path, *, offline_metadata: Path | None = None,
                  manifest_json: Path | None = None) -> dict[str, int]:
+    from ..library.migration import active
+    if active(None,metadata_db):
+        return {'deferred':1}
     if manifest_json and manifest_json.is_file():
         backfill_manifests(runtime_db, manifest_json)
     with contextlib.closing(sqlite3.connect(runtime_db)) as runtime, contextlib.closing(sqlite3.connect(metadata_db)) as product:
         return _sync_overlay_connections(product, runtime, offline_metadata=offline_metadata)
+
+
+_TORRENT_COLUMNS = ("info_hash", "torrent_path", "asset_kind", "magnet_uri", "info_name", "source_class",
+                    "effective_group", "language_hint", "scan_state", "scan_reason", "file_count", "total_bytes",
+                    "torrent_created_at", "created_by", "release_flags_json", "collection_hint", "video_height",
+                    "video_scan", "bit_depth", "metadata_state", "release_unit", "volume_sequence_json",
+                    "episode_sequence_json")
+_INSERT_TORRENT = "INSERT INTO runtime_torrent(" + ",".join(_TORRENT_COLUMNS) + ") VALUES(" + ",".join("?" for _ in _TORRENT_COLUMNS) + ")"
+
+
+def _torrent_values(row: sqlite3.Row | dict[str, Any]) -> tuple[Any, ...]:
+    value = {"asset_kind": "torrent", "metadata_state": "available", "release_unit": "unknown",
+             "volume_sequence_json": "[]", "episode_sequence_json": "[]", **dict(row)}
+    value["release_flags_json"] = value["release_flags_json"] or "[]"
+    return tuple(value.get(key) for key in _TORRENT_COLUMNS)
+
+
+def _candidate_files(runtime: sqlite3.Connection, info_hash: str) -> list[tuple[Any, ...]]:
+    return [(row["info_hash"], row["file_index"], row["source_path"], row["length"], file_kind(row["source_path"]))
+            for row in runtime.execute("SELECT * FROM torrent_manifest_file WHERE info_hash=? ORDER BY file_index", (info_hash,))]
+
+
+def _verified_release(torrent: sqlite3.Row, files: list[tuple[Any, ...]], episode_count: int) -> dict[str, Any]:
+    from ..catalog.episodes import parse_episode
+    from .title_identity import bracket_episode
+
+    main = [row[2] for row in files if row[4] == "main_video"]
+    result = dict(torrent)
+    if len(main) == 1 and result.get("release_unit") == "unknown":
+        number = bracket_episode(main[0])
+        if number is not None and number.is_integer():
+            result.update(release_unit="episode", episode_sequence_json=json.dumps([int(number)]))
+    elif episode_count >= 2 and len(main) >= episode_count:
+        numbers = {number for path in main if (number := parse_episode(path, episode_count)[1]) is not None}
+        if set(range(1, episode_count + 1)).issubset(numbers):
+            result.update(release_unit="collection", episode_sequence_json=json.dumps(list(range(1, episode_count + 1))))
+    return result
+
+
+def _store_search_candidate(product: sqlite3.Connection, torrent: sqlite3.Row, files: list[tuple[Any, ...]],
+                            bgm_id: int, owner_bgm_id: int, expected: int) -> bool:
+    info_hash = torrent["info_hash"]
+    if not any(row[4] == "main_video" for row in files):
+        return False
+    if product.execute("SELECT 1 FROM runtime_search_candidate WHERE info_hash=? AND owner_bgm_id<>? LIMIT 1",
+                       (info_hash, owner_bgm_id)).fetchone():
+        return False
+    product.execute("INSERT OR IGNORE INTO runtime_search_candidate VALUES(?,?,?)", (bgm_id, owner_bgm_id, info_hash))
+    verified = _verified_release(torrent, files, expected)
+    if not product.execute("SELECT 1 FROM runtime_torrent WHERE info_hash=? AND metadata_state='available'", (info_hash,)).fetchone():
+        product.execute("DELETE FROM runtime_torrent WHERE info_hash=?", (info_hash,))
+        product.execute(_INSERT_TORRENT, _torrent_values(verified))
+    else:
+        product.execute("UPDATE runtime_torrent SET release_unit=?,episode_sequence_json=?,scan_state=?,scan_reason=? WHERE info_hash=?",
+                        (verified["release_unit"], verified["episode_sequence_json"], verified["scan_state"], verified["scan_reason"], info_hash))
+    if not product.execute("SELECT 1 FROM runtime_torrent_file WHERE info_hash=? LIMIT 1", (info_hash,)).fetchone():
+        product.executemany("INSERT INTO runtime_torrent_file VALUES(?,?,?,?,?)", files)
+    return True
+
+
+def pending_search_targets(db: sqlite3.Connection, anime_id: int, info_hash: str) -> dict[int, set[str]]:
+    """Return certified logical titles/hashes for an explicitly selected pending candidate."""
+    owner = physical_anime_id(db, anime_id)
+    bgm = db.execute("SELECT bgm_id FROM anime_work WHERE id=?", (owner,)).fetchone()
+    if not bgm or not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_search_candidate'").fetchone():
+        return {}
+    selected = db.execute("""SELECT bgm_id FROM runtime_search_candidate c WHERE owner_bgm_id=? AND info_hash=?
+        AND NOT EXISTS(SELECT 1 FROM runtime_torrent_work WHERE info_hash=c.info_hash)""", (bgm[0], info_hash)).fetchone()
+    if not selected:
+        return {}
+    rows = db.execute("""SELECT w.id,c.info_hash FROM runtime_search_candidate c JOIN anime_work w ON w.bgm_id=c.bgm_id
+        WHERE c.owner_bgm_id=? AND c.bgm_id=? ORDER BY c.info_hash""", (bgm[0], selected[0]))
+    targets: dict[int, set[str]] = defaultdict(set)
+    for logical_id, candidate_hash in rows:
+        if physical_anime_id(db, logical_id) == owner:
+            targets[int(logical_id)].add(str(candidate_hash))
+    return dict(targets)
+
+
+def publish_search_results(metadata_db: Path, runtime_db: Path, anime_id: int, bgm_id: int,
+                           hashes: set[str], *, identified: set[str] | None = None) -> int:
+    """Import verified single-work search candidates without rebuilding the pool overlay."""
+    if not hashes:
+        return 0
+    from .content_policy import blocked
+    stamp = utcnow()
+    with contextlib.closing(sqlite3.connect(runtime_db, timeout=5)) as runtime, \
+            contextlib.closing(sqlite3.connect(metadata_db, timeout=5)) as product:
+        runtime.row_factory = product.row_factory = sqlite3.Row
+        product.execute("PRAGMA foreign_keys=ON")
+        product.execute("BEGIN IMMEDIATE")
+        with product:
+            identity = product.execute("SELECT bgm_id FROM anime_work WHERE id=?", (anime_id,)).fetchone()
+            if not identity or int(identity[0]) != bgm_id or blocked(product, anime_id):
+                raise ValueError("torrent_search_identity_changed")
+            owner = physical_anime_id(product, anime_id)
+            if blocked(product, owner):
+                raise ValueError("content_excluded")
+            work = product.execute("SELECT bgm_id,start_month,episode_count FROM anime_work WHERE id=?", (owner,)).fetchone()
+            count = 0
+            changed = False
+            for info_hash in sorted(hashes):
+                # Already indexed assets retain their original mappings, manifests and managed state.
+                current = product.execute("""SELECT t.metadata_state,
+                    EXISTS(SELECT 1 FROM runtime_torrent_work WHERE info_hash=t.info_hash AND anime_id=?),
+                    EXISTS(SELECT 1 FROM runtime_submission WHERE info_hash=t.info_hash)
+                    FROM runtime_torrent t WHERE info_hash=?""", (owner, info_hash)).fetchone()
+                if current and current[0] == "available" and current[1]:
+                    count += 1
+                    continue
+                if current and (current[2] or product.execute(
+                        "SELECT 1 FROM runtime_torrent_work WHERE info_hash=? LIMIT 1", (info_hash,)).fetchone()):
+                    continue
+                torrent = runtime.execute("SELECT * FROM torrent WHERE info_hash=? AND scan_state!='reject' AND metadata_state='available'",
+                                          (info_hash,)).fetchone()
+                if torrent is None:
+                    continue
+                links = runtime.execute("SELECT * FROM torrent_work WHERE info_hash=? AND mapping_state='verified'", (info_hash,)).fetchall()
+                if not links and identified and info_hash in identified and work is not None:
+                    files = _candidate_files(runtime, info_hash)
+                    count += _store_search_candidate(product, torrent, files, bgm_id, int(work["bgm_id"]), int(work["episode_count"] or 0))
+                    continue
+                if len(links) != 1:
+                    continue
+                link = links[0]
+                target = runtime.execute("SELECT * FROM anime_work WHERE work_id=?", (link["work_id"],)).fetchone()
+                try:
+                    verified_bgm = int(json.loads(target["evidence_json"]).get("bangumiSubjectId") or 0) if target else 0
+                    if not verified_bgm:
+                        verified_bgm = int(json.loads(link["evidence_json"]).get("bangumiSubjectId") or 0)
+                except (TypeError, ValueError):
+                    continue
+                if target is None or work is None or verified_bgm != int(work["bgm_id"]):
+                    continue
+                created = str(torrent["torrent_created_at"] or "")[:10]
+                if created and re.fullmatch(r"\d{4}-\d{2}", work["start_month"] or "") and created < work["start_month"] + "-01":
+                    continue
+                files = _candidate_files(runtime, info_hash)
+                if not files:
+                    continue
+                maps = [tuple(row) for row in runtime.execute("""SELECT info_hash,file_index,source_path,target_relative_path,length,
+                         selected,selection_reason FROM file_map WHERE info_hash=?""", (info_hash,))]
+                if len(maps) != len(files) or not any(row[5] for row in maps):
+                    continue
+                existing = product.execute("SELECT private_work_id,anime_id FROM runtime_work WHERE target_unc=?",
+                                           (target["target_unc"],)).fetchone()
+                if existing:
+                    if int(existing["anime_id"]) != owner:
+                        continue
+                    private_id = int(existing["private_work_id"])
+                else:
+                    private_id = int(target["work_id"])
+                    if product.execute("SELECT 1 FROM runtime_work WHERE private_work_id=?", (private_id,)).fetchone():
+                        private_id = int(product.execute("SELECT COALESCE(MAX(private_work_id),0)+1 FROM runtime_work").fetchone()[0])
+                    product.execute("INSERT INTO runtime_work VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                        private_id, owner, target["target_unc"], target["series_unc"], target["directory_name"],
+                        target["official_title"], target["date_code"], target["mal_id"], target["library_state"],
+                        target["scope_state"], target["relation_state"], "preexisting_local" if target["library_state"] == "existing" else "catalog",
+                        "verified_bangumi_subject_id", json.dumps({"bangumiSubjectId": verified_bgm}), stamp))
+                product.execute("DELETE FROM runtime_file_map WHERE info_hash=?", (info_hash,))
+                product.execute("DELETE FROM runtime_torrent WHERE info_hash=?", (info_hash,))
+                product.execute(_INSERT_TORRENT, _torrent_values(_verified_release(torrent, files, int(work["episode_count"] or 0))))
+                product.execute("INSERT INTO runtime_torrent_work VALUES(?,?,?,?,?,?,?)", (
+                    info_hash, owner, private_id, link["role"], link["priority_rank"], link["ranking_key_json"], link["evidence_json"]))
+                product.executemany("INSERT INTO runtime_torrent_file VALUES(?,?,?,?,?)", files)
+                product.executemany("INSERT INTO runtime_file_map VALUES(?,?,?,?,?,?,?)", maps)
+                attachments = [row[4] for row in files if row[4] in {"cd_audio", "scans", "bonus_video", "images", "subtitle"}]
+                product.execute("INSERT INTO runtime_torrent_summary VALUES(?,?,?,?,?,?,?)", (
+                    info_hash, " ".join(row[2] for row in files), len(files), 1, len(maps), len(attachments), len(set(attachments))))
+                product.execute("DELETE FROM runtime_search_candidate WHERE info_hash=? AND owner_bgm_id=?",
+                                (info_hash, int(work["bgm_id"])))
+                changed = True
+                count += 1
+            if changed:
+                refresh_watch_matches(product, anime_id=owner)
+            return count
 
 
 def _managed_snapshot(db: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
@@ -432,6 +621,7 @@ def _sync_overlay_connections(product: sqlite3.Connection, runtime: sqlite3.Conn
         "torrent": table_signal("torrent", "indexed_at"),
         "work": table_signal("anime_work", "verified_at"),
         "workStates": _work_state_signal(runtime),
+        "libraryPaths": str((runtime.execute("SELECT value FROM catalog_meta WHERE key='library_path_revision'").fetchone() or [''])[0]) if 'catalog_meta' in tables else '',
         "links": table_signal("torrent_work"),
         "targets": table_signal("torrent_target_path", "updated_at"),
         "resolutions": table_signal("torrent_resolution", "updated_at"),
@@ -494,19 +684,7 @@ def _sync_overlay_connections(product: sqlite3.Connection, runtime: sqlite3.Conn
             product.execute(f"DELETE FROM {table}")
         product.executemany("INSERT INTO runtime_work VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", mapped_rows)
         product.executemany("INSERT INTO runtime_review VALUES(?,?,?,?,?,?,?)", reviews)
-        def torrent_values():
-            for row in runtime.execute("SELECT * FROM torrent ORDER BY info_hash"):
-                keys = set(row.keys())
-                yield (
-                    row["info_hash"], row["torrent_path"], row["asset_kind"] if "asset_kind" in keys else "torrent",
-                    row["magnet_uri"] if "magnet_uri" in keys else None, row["info_name"], row["source_class"], row["effective_group"],
-                    row["language_hint"], row["scan_state"], row["scan_reason"], row["file_count"], row["total_bytes"],
-                    row["torrent_created_at"], row["created_by"], row["release_flags_json"] or "[]", row["collection_hint"],
-                    row["video_height"], row["video_scan"], row["bit_depth"], row["metadata_state"] if "metadata_state" in keys else "available",
-                    row["release_unit"] if "release_unit" in keys else "unknown",
-                    row["volume_sequence_json"] if "volume_sequence_json" in keys else "[]",
-                    row["episode_sequence_json"] if "episode_sequence_json" in keys else "[]")
-        product.executemany("INSERT INTO runtime_torrent VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", torrent_values())
+        product.executemany(_INSERT_TORRENT, map(_torrent_values, runtime.execute("SELECT * FROM torrent ORDER BY info_hash")))
         link_values = []
         for row in runtime.execute("SELECT * FROM torrent_work WHERE mapping_state='verified' ORDER BY info_hash,work_id"):
             anime_id = work_map.get(int(row["work_id"]))
@@ -546,7 +724,8 @@ def _sync_overlay_connections(product: sqlite3.Connection, runtime: sqlite3.Conn
                 (row["info_hash"], row["file_index"], row["source_path"], row["target_relative_path"], row["length"], row["selected"], row["selection_reason"])
                 for row in runtime.execute("SELECT * FROM file_map ORDER BY info_hash,file_index")))
         if submission_table:
-            product.executemany("INSERT INTO runtime_submission VALUES(?,?,?,?,?,?,?)", (
+            product.executemany("""INSERT INTO runtime_submission
+                (info_hash,qbt_save_path,category,tags_json,qbt_state,verified_at,plan_revision) VALUES(?,?,?,?,?,?,?)""", (
                 (row["info_hash"], row["qbt_save_path"], row["category"], row["tags_json"], row["qbt_state"], row["verified_at"], row["plan_revision"])
                 for row in runtime.execute("SELECT * FROM submission ORDER BY info_hash")))
         if asset_table:
@@ -563,8 +742,8 @@ def _sync_overlay_connections(product: sqlite3.Connection, runtime: sqlite3.Conn
             FROM runtime_torrent t
             LEFT JOIN (
               SELECT info_hash,GROUP_CONCAT(source_path,' ') manifest_text,COUNT(*) manifest_count,
-                     SUM(file_kind IN ('cd_audio','scans','bonus_video','images')) attachment_count,
-                     COUNT(DISTINCT CASE WHEN file_kind IN ('cd_audio','scans','bonus_video','images') THEN file_kind END) attachment_kinds
+                     SUM(file_kind IN ('cd_audio','scans','bonus_video','images','subtitle')) attachment_count,
+                     COUNT(DISTINCT CASE WHEN file_kind IN ('cd_audio','scans','bonus_video','images','subtitle') THEN file_kind END) attachment_kinds
               FROM runtime_torrent_file GROUP BY info_hash
             ) f USING(info_hash)
             LEFT JOIN (SELECT info_hash,COUNT(DISTINCT anime_id) link_count FROM runtime_torrent_work GROUP BY info_hash) l USING(info_hash)
@@ -748,7 +927,8 @@ def acquisition_fingerprint(item: dict[str, Any]) -> tuple[Any, ...]:
             item.get("resolution"), item.get("scan"), item.get("bitDepth"), item.get("releaseUnit"), item.get("releaseVariantKey", ""))
 
 
-def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, Any]) -> list[dict[str, Any]]:
+def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, Any],
+                       *, include_pending: bool = False) -> list[dict[str, Any]]:
     from . import content_policy
     if content_policy.blocked(db, anime_id):
         return []
@@ -766,20 +946,32 @@ def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, 
     subtitles = config["torrentPolicy"].get("subtitles", {})
     serial_language = serial_profile_language(config)
     allow_unlisted = config["torrentPolicy"].get("allowUnlisted", {})
-    rows = db.execute("""SELECT t.*,tw.priority_rank,tw.role,tw.private_work_id,
-             rw.date_code,rw.scope_state,rw.relation_state,aw.start_month archive_start,aw.episode_count archive_episode_count,
+    links = """SELECT info_hash,anime_id,priority_rank,role,private_work_id
+               FROM runtime_torrent_work WHERE anime_id=?"""
+    parameters = [anime_id]
+    if include_pending and db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_search_candidate'").fetchone():
+        links += """ UNION ALL SELECT DISTINCT c.info_hash,w.id,NULL,'primary',NULL
+                      FROM runtime_search_candidate c JOIN anime_work w ON w.bgm_id=c.owner_bgm_id
+                      WHERE w.id=? AND NOT EXISTS(SELECT 1 FROM runtime_torrent_work WHERE info_hash=c.info_hash)"""
+        parameters.append(anime_id)
+    rows = db.execute(f"""SELECT t.*,tw.priority_rank,tw.role,tw.private_work_id,
+             rw.date_code,COALESCE(rw.scope_state,
+                 (SELECT scope_state FROM runtime_work WHERE anime_id=tw.anime_id
+                     ORDER BY scope_state LIMIT 1),'active') scope_state,
+             rw.relation_state,aw.start_month archive_start,aw.episode_count archive_episode_count,
              EXISTS(SELECT 1 FROM runtime_submission s WHERE s.info_hash=t.info_hash) submitted,
              COALESCE(s.manifest_text,(SELECT GROUP_CONCAT(f.source_path,' ') FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash)) manifest_text,
              COALESCE(s.manifest_count,(SELECT COUNT(*) FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash)) manifest_count,
              COALESCE(s.link_count,(SELECT COUNT(DISTINCT x.anime_id) FROM runtime_torrent_work x WHERE x.info_hash=t.info_hash)) link_count,
              COALESCE(s.map_count,(SELECT COUNT(*) FROM runtime_file_map m WHERE m.info_hash=t.info_hash)) map_count,
-             COALESCE(s.attachment_count,(SELECT COUNT(*) FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash AND f.file_kind IN ('cd_audio','scans','bonus_video','images'))) attachment_count,
-             COALESCE(s.attachment_kinds,(SELECT COUNT(DISTINCT f.file_kind) FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash AND f.file_kind IN ('cd_audio','scans','bonus_video','images'))) attachment_kinds
-        FROM runtime_torrent_work tw JOIN runtime_torrent t ON t.info_hash=tw.info_hash
+             COALESCE(s.attachment_count,(SELECT COUNT(*) FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash AND f.file_kind IN ('cd_audio','scans','bonus_video','images','subtitle'))) attachment_count,
+             COALESCE(s.attachment_kinds,(SELECT COUNT(DISTINCT f.file_kind) FROM runtime_torrent_file f WHERE f.info_hash=t.info_hash AND f.file_kind IN ('cd_audio','scans','bonus_video','images','subtitle'))) attachment_kinds
+        FROM ({links}) tw JOIN runtime_torrent t ON t.info_hash=tw.info_hash
         LEFT JOIN runtime_torrent_summary s ON s.info_hash=t.info_hash
-        JOIN runtime_work rw ON rw.private_work_id=tw.private_work_id
+        LEFT JOIN runtime_work rw ON rw.private_work_id=tw.private_work_id
         JOIN anime_work aw ON aw.id=tw.anime_id
-        WHERE tw.anime_id=? ORDER BY COALESCE(tw.priority_rank,999999),t.info_hash""", (anime_id,))
+        WHERE tw.private_work_id IS NULL OR rw.private_work_id IS NOT NULL
+        ORDER BY COALESCE(tw.priority_rank,999999),t.info_hash""", parameters)
     result = []
     for row in rows:
         if content_policy.excluded_text(str(row["info_name"] or "")):
@@ -804,11 +996,14 @@ def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, 
         subtitle_enabled = True if family in {"archive", "serial"} else option_enabled(subtitles, row["language_hint"], allow_unlisted.get("subtitle", True))
         manifest_count = int(row["manifest_count"] or 0)
         link_count = int(row["link_count"] or 0)
-        exact_partition = link_count == 1 or int(row["map_count"] or 0) == manifest_count
+        pending_target = row["private_work_id"] is None
+        exact_partition = pending_target or link_count == 1 or int(row["map_count"] or 0) == manifest_count
         long_running_blocked = bool(config.get("scope", {}).get("excludeLongRunningContinuous", False)) and row["scope_state"] == "excluded_long_running"
         scope_ok = row["scope_state"] != "excluded" and not long_running_blocked
         eligible = bool(region_enabled and enabled and group_enabled and resolution_enabled and subtitle_enabled and scope_ok and row["scan_state"] != "reject" and row["metadata_state"] == "available" and manifest_count and exact_partition)
-        if not region_enabled:
+        if row["scan_state"] == "reject" or row["metadata_state"] != "available":
+            reason = "torrent_unavailable"
+        elif not region_enabled:
             reason = "region_disabled"
         elif not enabled:
             reason = "source_class_disabled"
@@ -845,6 +1040,7 @@ def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, 
             "attachmentCount": int(row["attachment_count"] or 0), "attachmentKinds": int(row["attachment_kinds"] or 0),
             "archiveStart": row["archive_start"], "expectedEpisodes": int(row["archive_episode_count"] or 0),
             "eligible": eligible, "eligibilityReason": reason,
+            "targetPending": pending_target,
             "canOverride": bool(not eligible and region_enabled and scope_ok and row["scan_state"] != "reject"
                                 and row["metadata_state"] == "available" and manifest_count and exact_partition),
         })
@@ -879,7 +1075,9 @@ def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, 
     global_episode_latest = max((max(item.get("episodeSequence") or [0]) for item in eligible_items), default=0)
     global_volume_latest = max((max(item.get("volumeSequence") or [0]) for item in eligible_items), default=0)
     strategies: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
-    for item in eligible_items:
+    for item in result:
+        if not (item["eligible"] or item["canOverride"]):
+            continue
         strategies[acquisition_fingerprint(item)].append(item)
     for members in strategies.values():
         episodes = {int(value) for item in members for value in item.get("episodeSequence", []) if int(value) > 0}
@@ -976,7 +1174,7 @@ def torrents_for_anime(db: sqlite3.Connection, anime_id: int, config: dict[str, 
             "size": directional_rank((policy.get("sizePriority") or ["larger"])[0], "larger", int(item.get("totalBytes") or 0)),
         }
         return tuple(values.get(name, 999999) for name in dimensions) + (str(item.get("infoHash")),)
-    result.sort(key=ranking)
+    result.sort(key=lambda item: (not item['eligible'], ranking(item)))
     for index, item in enumerate(result, 1):
         item["effectiveRank"] = index
     return result
@@ -1060,7 +1258,10 @@ def _create_plan_connected(db: sqlite3.Connection, config: dict[str, Any], reque
         if storage.state != AVAILABLE:
             raise StorageUnavailableError(f"library storage unavailable: {library_root}")
     requested_ids = sorted({int(value) for value in request.get("animeIds", [])})
-    anime_ids = sorted({physical_anime_id(db, value) for value in requested_ids})
+    requested_by_owner: dict[int, list[int]] = defaultdict(list)
+    for value in requested_ids:
+        requested_by_owner[physical_anime_id(db, value)].append(value)
+    anime_ids = sorted(requested_by_owner)
     if not anime_ids:
         raise ValueError("animeIds must contain at least one work")
     plan_id = plan_id or uuid.uuid4().hex
@@ -1078,7 +1279,7 @@ def _create_plan_connected(db: sqlite3.Connection, config: dict[str, Any], reque
         if status["state"] in {"queued", "downloading", "occupied_review", "deprecated", "upgrade_staged", "upgrade_blocked"}:
             raise ValueError(f"anime {anime_id} cannot be safely planned in state: {status['state']}")
         selected_hash = explicit.get(anime_id)
-        aliases = [value for value in requested_ids if physical_anime_id(db, value) == anime_id]
+        aliases = requested_by_owner[anime_id]
         override = bool(selected_hash and manual_policy_override(request, (anime_id, *aliases), f"torrent:{selected_hash}"))
         candidates = torrents_for_anime(db, anime_id, config)
         anchor = next((item for item in candidates if item['infoHash'] == selected_hash), None)
@@ -1097,7 +1298,7 @@ def _create_plan_connected(db: sqlite3.Connection, config: dict[str, Any], reque
         # Episode/volume selections represent an exact release stream. Expand
         # that stream with every non-overlapping unit sharing its fingerprint;
         # the UI presents this atomic set as one multi-episode/multi-volume row.
-        if torrents[0].get("releaseUnit") in {"episode", "volume"}:
+        if request.get("singleTorrent") is not True and torrents[0].get("releaseUnit") in {"episode", "volume"}:
             top = torrents[0]
             sequence_key = "episodeSequence" if top["releaseUnit"] == "episode" else "volumeSequence"
             seen = set(top.get(sequence_key) or [])
@@ -1195,7 +1396,9 @@ def _create_plan_connected(db: sqlite3.Connection, config: dict[str, Any], reque
                 "infoHash": info_hash, "resourceGroup": group, "savePath": existing_submission["qbt_save_path"] if existing_submission else _qbt_path(save_target, config),
                 "contentLayout": "NoSubfolder", "tags": sorted({group, *config["components"]["downloadClient"]["tags"], str(torrent["source_class"] or "Unknown"), *( ["collection"] if torrent["collection_hint"] or torrent["release_unit"] == "collection" else [])}),
                 "targets": targets, "files": files, "selectedBytes": selected_bytes,
+                "animeIds": sorted(value for anime_id, _, _ in selected_works for value in requested_by_owner[anime_id]),
                 "policyOverride": any(chosen.get("policyOverride") for _, chosen, _ in selected_works),
+                "policyReasons": sorted({chosen["eligibilityReason"] for _, chosen, _ in selected_works if chosen.get("policyOverride")}),
             })
     # Manual and automatic choices may be mixed in one cart. Different hashes
     # must never write the same final file, even when two logical Archive works
@@ -1233,9 +1436,12 @@ def _create_plan_connected(db: sqlite3.Connection, config: dict[str, Any], reque
         job["selectedBytes"] = sum(int(item.get("bytes") or item.get("length") or 0)
                                    for item in job["files"] if item.get("action") in selected_actions)
     jobs = [job for job in jobs if job["selectedBytes"] > 0]
+    from .mapper import require_torrent_series_layout
+    require_torrent_series_layout(db, config, jobs)
     payload = {"schemaVersion": "1.1", "approved": False, "planId": plan_id,
                "qbtEndpoint": config["components"]["downloadClient"]["endpoint"],
                "qbtLibraryRoot": config["deployment"]["qbtLibraryRoot"],
+               "libraryRoot": library_root_value,
                "category": config["components"]["downloadClient"]["category"], "jobs": jobs,
                "assessments": assessments}
     total = sum(int(job["selectedBytes"]) for job in jobs)
@@ -1298,9 +1504,13 @@ def build_queued_plan(db_path: Path, config: dict[str, Any], plan_id: str,
                        (utcnow(), f"{type(exc).__name__}: {exc}", plan_id))
 
 
-def get_plan(db_path: Path, plan_id: str) -> dict[str, Any] | None:
+def get_plan(db_path: Path, plan_id: str, *, status_only: bool = False) -> dict[str, Any] | None:
     with contextlib.closing(sqlite3.connect(db_path)) as db:
         db.row_factory = sqlite3.Row; migrate_overlay(db)
+        if status_only:
+            status = db.execute("SELECT state,approved,error_text FROM download_plan WHERE plan_id=?", (plan_id,)).fetchone()
+            return {"planId": plan_id, "state": status["state"], "approved": bool(status["approved"]),
+                    "error": status["error_text"]} if status else None
         row = db.execute("SELECT * FROM download_plan WHERE plan_id=?", (plan_id,)).fetchone()
         if not row:
             return None
@@ -1343,7 +1553,7 @@ def recoverable_plan_submissions(db_path: Path) -> list[dict[str, Any]]:
         migrate_overlay(db)
         rows = db.execute(
             "SELECT plan_id,state,plan_json FROM download_plan "
-            "WHERE approved=1 AND state IN ('submitting','retry') ORDER BY updated_at,plan_id"
+            "WHERE approved=1 AND state='submitting' ORDER BY updated_at,plan_id"
         ).fetchall()
         recovered: list[dict[str, Any]] = []
         for row in rows:
@@ -1358,32 +1568,6 @@ def recoverable_plan_submissions(db_path: Path) -> list[dict[str, Any]]:
                 continue
             recovered.append({"planId": row["plan_id"], "state": row["state"], "payload": payload})
         return recovered
-
-
-def record_completed_media(db: sqlite3.Connection, info_hash: str) -> int:
-    """Publish completed additions from their approved paths, without disk probes."""
-    recorded = 0
-    for row in db.execute("SELECT plan_json FROM download_plan WHERE state='submitted' ORDER BY updated_at DESC"):
-        payload = json.loads(row[0])
-        jobs = [job for job in payload.get("jobs", []) if job.get("infoHash") == info_hash]
-        if not jobs:
-            continue
-        for job in jobs:
-            for item in job.get("files", []):
-                if item.get("action") not in {"add_missing", "add_coexisting"} or not item.get("selected"):
-                    continue
-                owner, final = str(item.get("ownerPath") or ""), str(item.get("finalPath") or "")
-                if not owner or not final or not _collision_key(final).startswith(_collision_key(owner).rstrip('/') + '/'):
-                    continue
-                if not db.execute("SELECT 1 FROM runtime_work WHERE target_unc=?", (owner,)).fetchone():
-                    continue
-                recorded += db.execute("""INSERT OR IGNORE INTO runtime_asset(
-                    final_path,owner_path,bytes,source_info_hash,source_file_index,replacement_state,evidence_json,verified_at)
-                    VALUES(?,?,?,?,?,'current',?,?)""",
-                    (final, owner, int(item["length"]), info_hash, int(item["index"]),
-                     json.dumps({"basis": "completed_approved_download", "planId": payload["planId"]}), utcnow())).rowcount
-        break
-    return recorded
 
 
 def finish_plan_submission(db_path: Path, plan_id: str, *, success: bool, error: str | None = None,
@@ -1403,12 +1587,13 @@ def finish_plan_submission(db_path: Path, plan_id: str, *, success: bool, error:
                     db.execute("""INSERT INTO runtime_submission(info_hash,qbt_save_path,category,tags_json,qbt_state,verified_at,plan_revision)
                         VALUES(?,?,?,?,?,?,1) ON CONFLICT(info_hash) DO UPDATE SET qbt_save_path=excluded.qbt_save_path,
                         category=excluded.category,tags_json=excluded.tags_json,qbt_state=excluded.qbt_state,
-                        verified_at=excluded.verified_at,plan_revision=runtime_submission.plan_revision+1""",
+                        verified_at=excluded.verified_at,plan_revision=runtime_submission.plan_revision+1,
+                        delivery_state='unchecked'""",
                         (job["infoHash"], job["savePath"], payload["category"], json.dumps(job["tags"], ensure_ascii=False), "stoppedDL", stamp))
                     targets = [str(value) for value in job.get("targets", [])]
                     if targets:
                         marks = ",".join("?" for _ in targets)
-                        db.execute(f"UPDATE runtime_work SET library_state='queued',origin='managed_submission',updated_at=? WHERE target_unc IN ({marks})",
+                        db.execute(f"UPDATE runtime_work SET library_state='queued',origin='managed_submission',updated_at=? WHERE target_unc IN ({marks}) AND library_state<>'existing'",
                                    (stamp, *targets))
 
 

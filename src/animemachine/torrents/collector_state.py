@@ -11,6 +11,7 @@ import random
 import re
 import shutil
 import sqlite3
+import time
 from typing import Any, Iterable
 
 from .collector_filter import FILTER_RULESET_ID, SEARCH_RULESET_ID, FilterDecision
@@ -258,6 +259,21 @@ class CollectorState:
                     done=excluded.done,updated_at=excluded.updated_at""",
                 (jobset, source, term, max(1, int(next_page)), int(bool(expected_more)), int(bool(done)), utc_now()),
             )
+
+    def incremental_due(self,interval: float,*,now: float | None=None) -> bool:
+        """Restart-safe polling measured from the end of the previous round."""
+        now=time.time() if now is None else now
+        try:
+            ended=float(self._get_meta('native_incremental_ended_at') or 0)
+        except ValueError:
+            ended=0
+        if ended>now+60:  # The wall clock moved backwards; do not wait for it.
+            return True
+        return ended<=0 or now>=ended+max(60,interval)
+
+    def finish_incremental(self,*,now: float | None=None) -> None:
+        with self.db:
+            self._set_meta('native_incremental_ended_at',str(time.time() if now is None else now))
 
     def signature_seen(self, jobset: str, source: str, term: str, signature: str) -> sqlite3.Row | None:
         return self.db.execute(

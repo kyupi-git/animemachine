@@ -96,6 +96,25 @@ class DockerEntrypointTests(unittest.TestCase):
             entrypoint._drop_privileges(["run"])
         setuid.assert_not_called()
 
+    def test_matching_owner_preserves_existing_share_group(self):
+        module_os = mock.Mock(wraps=os)
+        module_os.environ = dict(os.environ)
+        module_os.name = 'posix'
+        module_os.geteuid = mock.Mock(return_value=0)
+        module_os.setgroups = mock.Mock()
+        module_os.setgid = mock.Mock()
+        module_os.setuid = mock.Mock()
+        module_os.chown = mock.Mock()
+        path = mock.Mock()
+        path.stat.return_value = mock.Mock(st_uid=1000, st_gid=1001)
+        with mock.patch.object(entrypoint, 'os', module_os), mock.patch.object(
+                entrypoint, '_numeric_id', return_value=1000), mock.patch.object(
+                entrypoint, '_writable_paths', return_value=[path]), mock.patch(
+                'animemachine.storage.sleep.sleeping_path', return_value=False):
+            entrypoint._drop_privileges(['run'])
+        module_os.chown.assert_not_called()
+        module_os.setuid.assert_called_once_with(1000)
+
     def test_newer_persistent_release_is_selected(self):
         with tempfile.TemporaryDirectory() as temp:
             base = Path(temp) / "base"; state = Path(temp) / "state"

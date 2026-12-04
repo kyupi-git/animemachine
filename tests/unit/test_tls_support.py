@@ -12,6 +12,29 @@ from animemachine.network import transport
 
 
 class TlsSupportTests(unittest.TestCase):
+    def test_reset_retires_borrowed_pools_until_the_last_request_finishes(self):
+        with mock.patch.object(transport, '_CLIENT_LANES', 1), mock.patch.object(
+                transport, '_environment_proxies', return_value={}), mock.patch.object(
+                transport, '_system_proxies', return_value={}), mock.patch.object(
+                transport.httpx, 'Client', side_effect=lambda **kwargs: mock.Mock()):
+            transport.reset()
+            with transport._borrow_client('https://active.invalid/a', 'direct', None) as first:
+                with transport._borrow_client('https://active.invalid/b', 'direct', None) as shared:
+                    self.assertIs(first, shared)
+                    transport.reset()
+                    transport.reset()
+                    first.close.assert_not_called()
+                    self.assertEqual(2, transport._CLIENT_USERS[first])
+                    with transport._borrow_client('https://active.invalid/c', 'direct', None) as fresh:
+                        self.assertIsNot(first, fresh)
+                        transport.reset()
+                        fresh.close.assert_not_called()
+                    fresh.close.assert_called_once()
+                first.close.assert_not_called()
+            first.close.assert_called_once()
+            self.assertFalse(transport._CLIENT_USERS)
+            transport.reset()
+
     def test_concurrent_same_origin_requests_use_bounded_independent_lanes(self):
         created=[]
         def factory(**kwargs):

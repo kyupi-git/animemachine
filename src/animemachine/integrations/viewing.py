@@ -74,6 +74,15 @@ class Store:
         with contextlib.closing(self._connect()) as db:
             return self._read(db, user_id, bgm_id)
 
+    def rebind_media(self,bgm_id: int,old_key: str,new_key: str) -> None:
+        """Preserve precise positions only for a verified move of the same file."""
+        if not old_key or not new_key or old_key==new_key:
+            return
+        with contextlib.closing(self._connect()) as db,db:
+            db.execute('''UPDATE viewing_anchor SET media_key=?,revision=revision+1,epoch=epoch+1
+                WHERE bgm_id=? AND media_key=?''',(new_key,bgm_id,old_key))
+            db.execute('UPDATE viewing_episode SET media_key=? WHERE bgm_id=? AND media_key=?',(new_key,bgm_id,old_key))
+
     def episode_position(self, user_id: int, bgm_id: int, episode: float) -> dict[str, Any]:
         with contextlib.closing(self._connect()) as db:
             anchor = self._read(db, user_id, bgm_id)

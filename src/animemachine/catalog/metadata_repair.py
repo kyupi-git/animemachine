@@ -41,8 +41,14 @@ def run_batch(db_path: Path, config: dict[str, Any], *, operation_lock: Any = No
     result = {"processed": 0, "repaired": 0, "failed": 0}
     with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as db:
         db.row_factory = sqlite3.Row; db.executescript(SCHEMA)
-        rows = db.execute("""SELECT q.*,w.bgm_id FROM metadata_repair_queue q JOIN anime_work w ON w.id=q.anime_id
-          WHERE q.state IN ('pending','retry') AND q.attempts<8 ORDER BY q.attempts,q.updated_at LIMIT ?""", (limit,)).fetchall()
+        rows = db.execute("""SELECT q.*,w.bgm_id,w.summary,w.start_month,w.episode_count
+          FROM metadata_repair_queue q JOIN anime_work w ON w.id=q.anime_id
+          WHERE q.state IN ('pending','retry','empty') AND (q.state='empty' OR q.attempts<8)
+          AND (q.state='pending' OR
+            (julianday(?)-julianday(q.updated_at))*86400 >= CASE
+              WHEN q.state='empty' THEN 604800 WHEN q.attempts<=1 THEN 60
+              WHEN q.attempts=2 THEN 300 WHEN q.attempts=3 THEN 900 ELSE 3600 END)
+          ORDER BY q.attempts,q.updated_at LIMIT ?""", (utcnow(),limit)).fetchall()
     for row in rows:
         result["processed"] += 1; stamp = utcnow()
         try:
@@ -52,10 +58,21 @@ def run_batch(db_path: Path, config: dict[str, Any], *, operation_lock: Any = No
                 [f"{str(base).rstrip('/')}/v0/subjects/{int(row['bgm_id'])}" for base in endpoints],
                 timeout=float(network.get("probeTimeoutSeconds", 12)),
                 cooldown=int(network.get("failureCooldownSeconds", 900)))
-            date = str(payload.get("date") or "")[:7] or None
+            if not isinstance(payload,dict):
+                raise ValueError('metadata response is not an object')
+            try:
+                date=dt.date.fromisoformat(str(payload.get('date') or '')).strftime('%Y-%m')
+            except ValueError:
+                date=None
+            summary=payload.get('summary')
+            summary=summary.strip() if isinstance(summary,str) else None
+            episodes=payload.get('eps')
+            episodes=episodes if type(episodes) is int and 0<episodes<=100000 else None
+            useful=bool((not row['summary'] and summary) or (not row['start_month'] and date)
+                        or (row['episode_count'] is None and episodes is not None))
             with operation_lock or contextlib.nullcontext():
                 with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as db, db:
-                    current = db.execute("SELECT bgm_id FROM anime_work WHERE id=?", (row["anime_id"],)).fetchone()
+                    current = db.execute("SELECT bgm_id,summary,start_month FROM anime_work WHERE id=?", (row["anime_id"],)).fetchone()
                     if not current or current[0] != row["bgm_id"]:
                         continue
                     db.executescript(SCHEMA)
@@ -64,10 +81,12 @@ def run_batch(db_path: Path, config: dict[str, Any], *, operation_lock: Any = No
                     db.execute("""UPDATE anime_work SET summary=CASE WHEN summary IS NULL OR summary='' THEN ? ELSE summary END,
                       start_month=CASE WHEN start_month IS NULL OR start_month='' THEN ? ELSE start_month END,
                       episode_count=COALESCE(episode_count,?) WHERE id=?""",
-                      (payload.get("summary"), date, payload.get("eps"), row["anime_id"]))
-                    db.execute("UPDATE metadata_repair_queue SET state='complete',attempts=attempts+1,last_error=NULL,updated_at=? WHERE anime_id=?",
-                               (stamp, row["anime_id"]))
-            result["repaired"] += 1
+                      (summary,date,episodes,row["anime_id"]))
+                    missing_summary=not (current[1] or summary)
+                    missing_date=not (current[2] or date)
+                    db.execute("UPDATE metadata_repair_queue SET state=?,attempts=attempts+1,last_error=NULL,updated_at=? WHERE anime_id=?",
+                               ('empty' if missing_summary or missing_date else 'complete',stamp,row['anime_id']))
+            result["repaired"] += int(useful)
         except Exception as exc:
             with operation_lock or contextlib.nullcontext():
                 with contextlib.closing(sqlite3.connect(db_path, timeout=30)) as db, db:

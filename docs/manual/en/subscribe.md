@@ -1,12 +1,12 @@
 # 4. Subscribe and download
 
-Choose a release, then subscribe or submit a download task. Ani-RSS subscriptions follow later episodes automatically; Torrent downloads submit the release you select now.
+Choose a release, then subscribe or submit a download task. Ani-RSS subscriptions follow later episodes automatically; For Torrent downloads, you choose which release to download and when to start it.
 
 ## Find the title
 
 1. Enter a title in **Title / alias**, or open **Release radar**.
 2. In the radar, select its season and click the title to open details.
-3. Check the **Ani-RSS** results; use resource search if you need fresh results.
+3. Under **Ani-RSS subscriptions**, choose **Search via Ani-RSS**.
 
 ![Release radar: seasonal titles and episode updates](../../images/release-radar.en.png)
 
@@ -16,7 +16,7 @@ Choose a release, then subscribe or submit a download task. Ani-RSS subscription
 
 1. Choose a release group.
 2. If it offers several variants, use the dropdown to check subtitles, platform, and quality, such as simplified/traditional Chinese or Baha.
-3. Select the release and choose **Enable subscription**. Check the group and variant on the confirmation page, then choose **Enable subscription** again.
+3. Select the release and choose **Subscribe via Ani-RSS**.
 4. Wait for **Subscribed**. Downloaded episodes appear in the title's playback area.
 
 ![Choose a group and its specific release variant](../../images/resource-variants.en.png)
@@ -36,10 +36,12 @@ For BDRip and other collection editions, choose **Track archive releases**. Matc
 ## Choose a Torrent release
 
 1. Confirm qBittorrent is connected in **Settings → Connections**.
-2. Choose **Search torrents** in title details and wait for results.
+2. Choose **Search torrents** in title details. Verified results are selectable as soon as they appear, and online results continue to arrive.
 3. Expand **Torrent**, choose a group, then choose its subtitle and quality variant.
-4. Choose **Preview download plan**, check the title, files, and destination, then submit.
-5. Open qBittorrent, select the newly added stopped task, and start it.
+4. Choose **Send to qBittorrent**.
+5. In **Download tasks**, select **Start download** when the task is ready.
+
+To add your own `.torrent`, select **Upload torrent** in the same section, check the matched title, and send it. For several titles, use **Task preview** at the bottom to review the files and destinations before submitting. After submitting a batch, select the tasks and choose **Start selected downloads**. You can wake the library for the current action during quiet hours.
 
 ![Expand Torrent results and select a group and variant](../../images/manual/torrent-results.en.png)
 
@@ -61,4 +63,4 @@ For an existing pool, you can turn off automatic collection while keeping schedu
 
 ## A download has not started
 
-Check connection and task status in AnimeMachine, then inspect the task and available seeds in qBittorrent. A submitted task waiting for peers differs from a download not yet submitted. Follow the [download checks](troubleshooting.md#download) in order.
+In **Download tasks**, choose **Start download** for a task marked **Ready to start**. **Waiting for peers** means qBittorrent has started the task and needs a reachable seeder. See the [download checks](troubleshooting.md#download) if a task stays queued or shows an error.

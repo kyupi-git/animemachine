@@ -229,10 +229,14 @@ def merge_metadata(target: Path, incoming: Path, catalog_module: Any) -> dict[st
     db = sqlite3.connect(target, timeout=120)
     try:
         db.execute("PRAGMA busy_timeout=120000")
+        # Bulk replacement updates several large indexes. SQLite's small default
+        # cache repeatedly spills the same dirty pages during a full Archive merge.
+        # Bound this connection's cache without changing durability or other readers.
+        db.execute("PRAGMA cache_size=-65536")
         db.execute("PRAGMA foreign_keys=ON")
         current = dict(db.execute("SELECT key,value FROM metadata WHERE key IN ('archive_name','archive_created_at')"))
         with contextlib.closing(sqlite3.connect(incoming.resolve().as_uri() + "?mode=ro", uri=True)) as source:
-            candidate = dict(source.execute("SELECT key,value FROM metadata WHERE key IN ('archive_name','archive_created_at')"))
+            candidate = dict(source.execute("SELECT key,value FROM metadata WHERE key IN ('archive_name','archive_created_at','theme_rule_version')"))
             incoming_columns = {row[1] for row in source.execute('PRAGMA table_info(anime_work)')}
         current_time = archive_release_time(current.get('archive_name'), current.get('archive_created_at'))
         incoming_time = archive_release_time(candidate.get('archive_name'), candidate.get('archive_created_at'))
@@ -247,9 +251,12 @@ def merge_metadata(target: Path, incoming: Path, catalog_module: Any) -> dict[st
             columns = ["bgm_id", *scalar]
             joined = ",".join(columns)
             db.execute(f"INSERT INTO anime_work({joined}) SELECT {joined} FROM incoming.anime_work s WHERE NOT EXISTS(SELECT 1 FROM anime_work t WHERE t.bgm_id=s.bgm_id)")
-            for column in scalar:
-                fallback = f"COALESCE(NULLIF((SELECT s.{column} FROM incoming.anime_work s WHERE s.bgm_id=anime_work.bgm_id),''),{column})" if column not in {"episode_count"} else f"COALESCE((SELECT s.{column} FROM incoming.anime_work s WHERE s.bgm_id=anime_work.bgm_id),{column})"
-                db.execute(f"UPDATE anime_work SET {column}={fallback} WHERE EXISTS(SELECT 1 FROM incoming.anime_work s WHERE s.bgm_id=anime_work.bgm_id)")
+            if scalar:
+                replacements = [f"COALESCE(s.{column},anime_work.{column})" if column == 'episode_count' else
+                                f"COALESCE(NULLIF(s.{column},''),anime_work.{column})" for column in scalar]
+                db.execute(f"UPDATE anime_work SET ({','.join(scalar)})=(SELECT {','.join(replacements)} "
+                           "FROM incoming.anime_work s WHERE s.bgm_id=anime_work.bgm_id) "
+                           "WHERE EXISTS(SELECT 1 FROM incoming.anime_work s WHERE s.bgm_id=anime_work.bgm_id)")
 
             sourced = {
                 "anime_title": ["language", "title", "title_type", "source"],
@@ -258,9 +265,30 @@ def merge_metadata(target: Path, incoming: Path, catalog_module: Any) -> dict[st
                 "anime_relation": ["related_bgm_id", "related_title", "relation_type", "relation_code", "strict_group", "source", "related_subject_type", "related_subject_kind", "related_subject_meta_json"],
             }
             for table, fields in sourced.items():
-                db.execute(f"DELETE FROM {table} WHERE source='bangumi-archive' AND anime_id IN (SELECT t.id FROM anime_work t JOIN incoming.anime_work s ON s.bgm_id=t.bgm_id)")
+                changed_filter = ''
+                if table in {'anime_title', 'anime_staff', 'anime_cast'}:
+                    # Exact multiset comparison, including NULLs and duplicate
+                    # credits. Reuse unchanged indexed facts instead of deleting
+                    # and rewriting a million rows on every weekly update.
+                    grouped = ','.join('x.' + field for field in fields)
+                    fresh = f"SELECT {grouped},COUNT(*) FROM incoming.{table} x WHERE x.anime_id=s.id GROUP BY {grouped}"
+                    retained = f"SELECT {grouped},COUNT(*) FROM {table} x WHERE x.anime_id=t.id AND x.source='bangumi-archive' GROUP BY {grouped}"
+                    db.execute('DROP TABLE IF EXISTS temp.archive_changed_work')
+                    db.execute('CREATE TEMP TABLE archive_changed_work(anime_id INTEGER PRIMARY KEY)')
+                    db.execute('INSERT INTO archive_changed_work SELECT t.id FROM incoming.anime_work s NOT INDEXED '
+                               'CROSS JOIN anime_work t WHERE t.bgm_id=s.bgm_id AND '
+                               f'(EXISTS({fresh} EXCEPT {retained}) OR EXISTS({retained} EXCEPT {fresh}))')
+                    if not db.execute('SELECT 1 FROM archive_changed_work LIMIT 1').fetchone():
+                        continue
+                    # An IN subquery can expand into a target-row loop despite
+                    # CROSS JOIN, repeating it for every incoming credit.
+                    changed_filter = ' AND EXISTS(SELECT 1 FROM archive_changed_work c WHERE c.anime_id=t.id)'
+                db.execute(f"DELETE FROM {table} WHERE source='bangumi-archive' AND anime_id IN (SELECT t.id FROM anime_work t JOIN incoming.anime_work s ON s.bgm_id=t.bgm_id{changed_filter})")
                 field_sql = ",".join(fields)
-                db.execute(f"INSERT OR IGNORE INTO {table}(anime_id,{field_sql}) SELECT t.id,{','.join('x.'+f for f in fields)} FROM incoming.{table} x JOIN incoming.anime_work s ON s.id=x.anime_id JOIN anime_work t ON t.bgm_id=s.bgm_id")
+                # Stream each incoming table in physical order. A stale estimate
+                # from the smaller season Catalog otherwise chooses per-work
+                # index walks over million-row staff/cast tables.
+                db.execute(f"INSERT OR IGNORE INTO {table}(anime_id,{field_sql}) SELECT t.id,{','.join('x.'+f for f in fields)} FROM incoming.{table} x CROSS JOIN incoming.anime_work s CROSS JOIN anime_work t WHERE s.id=x.anime_id AND t.bgm_id=s.bgm_id{changed_filter}")
             if db.execute("SELECT 1 FROM incoming.sqlite_master WHERE type='table' AND name='archive_entity_name'").fetchone():
                 db.execute("""DELETE FROM archive_entity_name WHERE
                     (entity_kind='character' AND entity_id IN (SELECT character_id FROM incoming.anime_cast)) OR
@@ -276,8 +304,11 @@ def merge_metadata(target: Path, incoming: Path, catalog_module: Any) -> dict[st
                 "anime_country": ["country_code", "evidence"],
             }
             for table, fields in simple.items():
-                db.execute(f"DELETE FROM {table} WHERE anime_id IN (SELECT t.id FROM anime_work t JOIN incoming.anime_work s ON s.bgm_id=t.bgm_id WHERE EXISTS(SELECT 1 FROM incoming.{table} x WHERE x.anime_id=s.id))")
-                db.execute(f"INSERT OR IGNORE INTO {table}(anime_id,{','.join(fields)}) SELECT t.id,{','.join('x.'+f for f in fields)} FROM incoming.{table} x JOIN incoming.anime_work s ON s.id=x.anime_id JOIN anime_work t ON t.bgm_id=s.bgm_id")
+                # A changed tag set may produce no themes at all. Replace both
+                # derived tables for that work instead of keeping stale themes.
+                evidence_table = 'anime_tag' if table in {'anime_theme', 'anime_theme_evidence'} else table
+                db.execute(f"DELETE FROM {table} WHERE anime_id IN (SELECT t.id FROM anime_work t JOIN incoming.anime_work s ON s.bgm_id=t.bgm_id WHERE EXISTS(SELECT 1 FROM incoming.{evidence_table} x WHERE x.anime_id=s.id))")
+                db.execute(f"INSERT OR IGNORE INTO {table}(anime_id,{','.join(fields)}) SELECT t.id,{','.join('x.'+f for f in fields)} FROM incoming.{table} x CROSS JOIN incoming.anime_work s CROSS JOIN anime_work t WHERE s.id=x.anime_id AND t.bgm_id=s.bgm_id")
             db.execute("""DELETE FROM anime_release_event
                 WHERE source LIKE 'bangumi-archive:%' AND anime_id IN (
                     SELECT t.id FROM anime_work t JOIN incoming.anime_work s ON s.bgm_id=t.bgm_id
@@ -288,7 +319,11 @@ def merge_metadata(target: Path, incoming: Path, catalog_module: Any) -> dict[st
                 JOIN incoming.anime_work s ON s.id=x.anime_id
                 JOIN anime_work t ON t.bgm_id=s.bgm_id""")
             catalog_module.rebuild_studio_clusters(db)
-            catalog_module.rebuild_theme_clusters(db)
+            if candidate.get('theme_rule_version') != catalog_module.THEME_RULE_VERSION:
+                catalog_module.rebuild_theme_clusters(db)
+            else:
+                db.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('theme_rule_version',?)",
+                           (catalog_module.THEME_RULE_VERSION,))
             for key in ("archive_name", "archive_created_at", "archive_digest", "record_count", "built_at",
                         "release_event_source_version", "catalog_scope", 'entity_name_projection'):
                 db.execute("INSERT INTO metadata(key,value) SELECT key,value FROM incoming.metadata WHERE key=? ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key,))

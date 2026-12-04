@@ -10,6 +10,8 @@ Continue watching combines subscribed TV titles with new episodes left to watch.
 4. Drag each row by its handle to change the order. Adjust the episode range if needed.
 5. Choose a player. The final playlist includes checked titles only, from top to bottom.
 
+Long-running series are off by default. Choose **Enable long-running** above the radar to show the **Long-running** tab. Subscribed series with new episodes also join the viewing queue. For a large backlog, adjust the episode range first; the playlist keeps the entire range you select.
+
 ![Continue watching: select titles and drag them into order](../../images/continue-watching.en.png)
 
 **Expected result:** the player's playlist contains the selected titles and episodes in your chosen order.

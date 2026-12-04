@@ -24,6 +24,7 @@ from . import connectivity, tls
 _LOCK = threading.RLock()
 _CLIENTS: dict[tuple[str, str, int], httpx.Client] = {}
 _CLIENT_USERS: dict[httpx.Client, int] = {}
+_RETIRED_CLIENTS: set[httpx.Client] = set()
 _MAX_IDLE_CLIENTS = 32
 _CLIENT_LANES = 4
 _PROXY_SIGNATURE: tuple[tuple[str, str], ...] | None = None
@@ -443,16 +444,25 @@ def _borrow_client(url: str, route_mode: str, proxy_url: str | None):
                 _CLIENT_USERS[selected] = remaining
             else:
                 _CLIENT_USERS.pop(selected, None)
+                if selected in _RETIRED_CLIENTS:
+                    _RETIRED_CLIENTS.remove(selected)
+                    selected.close()
             _prune_clients()
 
 
 def reset() -> None:
     global _PROXY_SIGNATURE, _PROXY_REVISION, _NETWORK_BASE_CACHE
     with _LOCK:
-        for current in _CLIENTS.values():
-            current.close()
+        retired = list(_CLIENTS.values())
         _CLIENTS.clear()
-        _CLIENT_USERS.clear()
+        # TLS I/O may still be running in another thread. Closing its socket
+        # here can let the OS reuse the descriptor before that operation ends.
+        # New requests use fresh pools; borrowed pools close on final release.
+        for current in retired:
+            if _CLIENT_USERS.get(current):
+                _RETIRED_CLIENTS.add(current)
+            else:
+                current.close()
         _PROXY_SIGNATURE = None
         _PROXY_REVISION = 0
         _NETWORK_BASE_CACHE = None

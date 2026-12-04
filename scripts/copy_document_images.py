@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Copy portable documentation, using still previews for README demonstration GIFs."""
+"""Complete the portable documentation and use stills for README demonstrations."""
 
 from __future__ import annotations
 
@@ -9,6 +9,14 @@ import shutil
 
 
 DEMO_PREVIEWS = {"demo_radar.gif": "release-radar", "demo_relationship.gif": "relationship-graph"}
+COMPOSE_GUIDE_FILES = (
+    "README.md", "README.en.md", "README.ja.md", "compose.yaml",
+    "templates/01-animemachine-standalone/compose.yaml",
+    "templates/02-animemachine-external-qbt/compose.yaml",
+    "templates/03-animemachine-managed-qbt/compose.yaml",
+    "templates/04-full-stack/compose.yaml",
+    "advanced/collector/compose.yaml",
+)
 
 
 def readme_previews(source: Path, directory: Path) -> dict[Path, str]:
@@ -34,6 +42,14 @@ def readme_previews(source: Path, directory: Path) -> dict[Path, str]:
     return replacements
 
 
+def copy_compose_guides(release: Path) -> None:
+    source = Path(__file__).resolve().parents[1] / "deploy/compose"
+    for name in COMPOSE_GUIDE_FILES:
+        target = release / "deploy/compose" / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source / name, target)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("source", type=Path)
@@ -49,6 +65,8 @@ def main() -> None:
     )
     for path, text in replacements.items():
         path.write_text(text, encoding="utf-8", newline="\n")
+    if args.readme_dir:
+        copy_compose_guides(args.readme_dir)
 
 
 if __name__ == "__main__":

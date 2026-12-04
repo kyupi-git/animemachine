@@ -10,8 +10,6 @@
 4. 打开解压后的文件夹，双击 **`AnimeMachine.cmd`**，保留启动窗口。
 5. 在浏览器打开 **<http://localhost:8787>**。
 
-![Windows 启动窗口、解压后的目录与首页](../../images/manual/windows-release.png)
-
 **完成标志：** 出现 AnimeMachine 登录页面。用户名和初始密码位于启动窗口；接下来阅读[首次打开](first-use.md)。
 
 发布包包含运行环境。后续仍从同一目录双击 `AnimeMachine.cmd` 启动；关闭启动窗口即可停止。

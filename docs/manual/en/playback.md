@@ -13,6 +13,8 @@ Once media is accessible, choose an episode and a player in title details. The p
 
 **Expected result:** the player starts the selected episode. To play several titles consecutively, use [Continue watching](continue-watching.md).
 
+Long titles are shown in groups of 100 episodes, with an episode-number field for jumping directly. Playback from title details includes up to 100 episodes from your starting point. Continue watching uses the range selected on its confirmation screen.
+
 ## Save precise positions with PotPlayer
 
 1. Choose **Install progress extension** to download the extension package.

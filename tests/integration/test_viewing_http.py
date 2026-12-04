@@ -471,7 +471,7 @@ class ViewingHTTPTests(unittest.TestCase):
         urls = [line for line in playlist.splitlines() if line.startswith("http")]
         self.assertEqual(2, len(urls))
         for row, url in zip(reversed(rows), urls):
-            self.assertIn(f"episode-{row['id']}.mp4", url)
+            self.assertTrue(url.endswith('/episode.anm?anm=1'))
             with self.request(url, method="HEAD") as response:
                 self.assertEqual(200, response.status)
             with self.request(url) as response:
@@ -516,7 +516,7 @@ class ViewingHTTPTests(unittest.TestCase):
                 handoff = json.load(response)
         with self.request(handoff["playlistUrl"]) as response:
             media_url = next(line for line in response.read().decode().splitlines() if line.startswith("http"))
-        self.assertTrue(media_url.endswith("Show%20-%2001.mp4?anm=1"))
+        self.assertTrue(media_url.endswith("/episode.anm?anm=1"))
         token = urllib.parse.urlparse(media_url).path.split("/")[4]
         manifest_url = f"/api/playback/item/{token}/episode.anm"
         with self.request(manifest_url) as response:

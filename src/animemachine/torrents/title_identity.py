@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from pathlib import PurePosixPath
 
 TECH = re.compile(r"(?i)(?:bd[ ._-]*(?:rip|remux|box)|bdmv|dvd[ ._-]*(?:rip|iso)|web[ ._-]*(?:dl|rip)|remux|iso|1080[pi]?|720p|2160p|x26[45]|hevc|avc|flac|aac|10bit|ma10p|hi10p|chs|cht|\bsc\b|\btc\b|complete|batch|fin|reseed|rev)")
 
@@ -13,6 +14,52 @@ def norm(value: str | None) -> str:
         for ch in unicodedata.normalize("NFKC", value or "").casefold()
         if ch.isalnum() and ch not in {"x", "×", "✕", "✖"}
     )
+
+
+SEASON_MARKER = re.compile(r"(?i)(?<!\w)(?:season[ ._-]*|s(?=\d))0*(\d{1,2})(?!\d)")
+EXTRA_MARKER = re.compile(r"(?i)(?<!\w)(?:ova|oad)(?=\W|\d|$)")
+BRACKET_EPISODE = re.compile(r"\[0*(\d{1,4}(?:\.\d+)?)(?:v\d+)?\](?=\s*(?:\[|\(|$))", re.I)
+
+
+def bracket_episode(value: str) -> float | None:
+    """Read a terminal bracketed episode without treating years as episodes."""
+    stem = PurePosixPath(value.replace("\\", "/")).name
+    stem = re.sub(r"(?i)\.(?:torrent|mkv|mp4|m2ts|webm|avi|ts)$", "", stem)
+    for token in BRACKET_EPISODE.findall(stem):
+        number = float(token)
+        if not 1900 <= number <= 2099 and number not in {480, 540, 576, 720, 1080, 2160, 4320}:
+            return number
+    return None
+
+
+def release_names(value: str) -> list[str]:
+    """Extract title text while leaving season and medium evidence to the caller."""
+    name = unicodedata.normalize("NFKC", value)
+    name = PurePosixPath(name.replace("\\", "/")).name if "/" in name and " / " not in name else name
+    name = re.sub(r"(?i)\.(?:torrent|mkv|mp4|m2ts|webm|avi|ts)$", "", name)
+    prefixes = list(re.finditer(r"\s*\[([^\[\]]+)\]", name))
+    leading_title = []
+    cursor = 0
+    for match in prefixes:
+        if match.start() != cursor:
+            break
+        cursor = match.end()
+        label = match[1].strip()
+        if not TECH.search(label) and len(label.split()) >= 2 and not EXTRA_MARKER.search(label):
+            leading_title.append(label)
+    head = name[cursor:].strip()
+    head = re.sub(r"^\s*\((?:19|20)\d{2}\)\s*", "", head)
+    head = re.split(r"\s*[\[(](?=[^)\]]*(?:\d{3,4}p|bd(?:\W|rip)|web[- .]?dl|hevc|uncensored))", head,
+                    maxsplit=1, flags=re.I)[0]
+    head = head.split("[", 1)[0].strip()
+    head = re.sub(r"(?i)\s*\((?:season[ ._-]*|s)0*\d{1,2}\)\s*$", "", head)
+    head = re.sub(r"(?i)\s+(?:season[ ._-]*|s)0*\d{1,2}(?=\s*(?:[-_]|$))", "", head)
+    head = re.sub(r"(?i)\s*(?:-\s*)?(?:ova|oad)(?:[ ._-]*0*\d{1,3})?\s*$", "", head)
+    head = re.sub(r"\s*(?:[-_]\s*|\s+)(?:S\d+E|EP?)?0*\d{1,4}(?:\.\d+)?(?:v\d+)?$", "", head, flags=re.I)
+    head = re.sub(r"\s*\[(?:\d{1,4}(?:\.\d+)?|OVA|OAD)\].*$", "", head, flags=re.I)
+    result = [head.strip(" -_"), *leading_title]
+    result.extend(part.strip(" -_") for part in re.split(r"\s+[/／|｜]\s+|\s+[-–—]\s+", head))
+    return list(dict.fromkeys(name for name in result if len(norm(name)) >= 2))
 
 
 def queries(name: str, partial: bool = False) -> list[str]:

@@ -36,6 +36,11 @@ class ReleaseContractTests(unittest.TestCase):
                     self.assertTrue((release / target).is_file())
             self.assertFalse(list((release / "docs/images").glob("*.gif")))
             self.assertEqual(2, len(list(source.glob("*.gif"))), "source demonstrations are preserved")
+            compose = release / "deploy/compose"
+            for suffix in ("", ".en", ".ja"):
+                self.assertTrue((compose / f"README{suffix}.md").is_file())
+            self.assertEqual(4, len(list((compose / "templates").glob("*/compose.yaml"))))
+            self.assertFalse(list(compose.rglob(".env")))
 
     def test_document_images_exclude_os_metadata_and_archives_reject_it(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -250,9 +255,9 @@ class ReleaseContractTests(unittest.TestCase):
         root = ROOT / "deploy" / "compose" / "templates"
         third = (root / "03-animemachine-managed-qbt" / "compose.yaml").read_text(encoding="utf-8")
         fourth = (root / "04-full-stack" / "compose.yaml").read_text(encoding="utf-8")
-        self.assertIn("lscr.io/linuxserver/qbittorrent:5.2.3", third)
-        self.assertIn("lscr.io/linuxserver/qbittorrent:5.2.3", fourth)
-        self.assertIn("wushuo894/ani-rss:v3.2.53", fourth)
+        self.assertIn("lscr.io/linuxserver/qbittorrent:5.3.1", third)
+        self.assertIn("lscr.io/linuxserver/qbittorrent:5.3.1", fourth)
+        self.assertIn("wushuo894/ani-rss:v3.3.3", fourth)
         self.assertNotIn(":latest", third + fourth)
         advanced = (root.parent / "advanced" / "collector" / ".env.example").read_text(encoding="utf-8")
         self.assertIn("TORRENT_COLLECTOR_HISTORY_ENABLED", advanced)

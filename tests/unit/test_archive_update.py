@@ -17,6 +17,96 @@ SAMPLE = Path(__file__).resolve().parents[1] / "fixtures" / "anime-catalog.sqlit
 
 
 class ArchiveUpdateTests(unittest.TestCase):
+    def test_expanding_season_catalog_does_not_repeat_all_changed_ids_per_credit(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target, incoming = Path(folder) / 'target.sqlite3', Path(folder) / 'incoming.sqlite3'
+            for path in (target, incoming):
+                shutil.copy2(SAMPLE, path)
+                catalog.ensure_catalog_features(path)
+            with contextlib.closing(sqlite3.connect(incoming)) as db, db:
+                base = db.execute('SELECT id FROM anime_work LIMIT 1').fetchone()[0]
+                columns = [row[1] for row in db.execute('PRAGMA table_info(anime_work)') if row[1] not in {'id', 'bgm_id'}]
+                fields = ','.join(columns)
+                for number in range(200):
+                    identity = db.execute(f'INSERT INTO anime_work(bgm_id,{fields}) SELECT ?,{fields} FROM anime_work WHERE id=?',
+                                          (900000000 + number, base)).lastrowid
+                    db.executemany('INSERT INTO anime_staff(anime_id,name,role,role_type,source) VALUES(?,?,?,?,?)',
+                                   [(identity, f'Person {index}', 'Director', 'director', 'bangumi-archive') for index in range(80)])
+            original_connect = sqlite3.connect
+            class BoundedConnection(sqlite3.Connection):
+                def execute(self, sql, *args, **kwargs):
+                    if not sql.startswith('INSERT OR IGNORE INTO anime_staff('):
+                        return super().execute(sql, *args, **kwargs)
+                    budget = [0]
+                    def progress():
+                        budget[0] += 1000
+                        return budget[0] > 2000000
+                    self.set_progress_handler(progress, 1000)
+                    try:
+                        return super().execute(sql, *args, **kwargs)
+                    finally:
+                        self.set_progress_handler(None, 0)
+            def connect(*args, **kwargs):
+                return original_connect(*args, **kwargs, factory=BoundedConnection)
+            with mock.patch.object(archive_update.sqlite3, 'connect', side_effect=connect):
+                result = archive_update.merge_metadata(target, incoming, catalog)
+            self.assertEqual(200, result['addedWorks'])
+            with contextlib.closing(sqlite3.connect(target)) as db:
+                self.assertEqual(16000, db.execute('SELECT COUNT(*) FROM anime_staff s JOIN anime_work w ON w.id=s.anime_id WHERE w.bgm_id>=900000000').fetchone()[0])
+
+    def test_source_delta_preserves_duplicate_null_credits_and_other_providers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target, incoming = Path(folder) / 'target.sqlite3', Path(folder) / 'incoming.sqlite3'
+            for path in (target, incoming):
+                shutil.copy2(SAMPLE, path)
+                catalog.ensure_catalog_features(path)
+                with contextlib.closing(sqlite3.connect(path)) as db, db:
+                    identity = db.execute('SELECT id FROM anime_work LIMIT 1').fetchone()[0]
+                    db.execute('DELETE FROM anime_staff WHERE anime_id=?', (identity,))
+                    db.execute('DELETE FROM anime_cast WHERE anime_id=?', (identity,))
+                    db.executemany('INSERT INTO anime_staff(anime_id,person_id,name,role,role_type,source) VALUES(?,?,?,?,?,?)', [
+                        (identity, None, 'Duplicate', 'Director', '', 'bangumi-archive'),
+                        (identity, None, 'Duplicate', 'Director', '', 'bangumi-archive'),
+                    ])
+            with contextlib.closing(sqlite3.connect(target)) as db, db:
+                db.execute("INSERT INTO anime_staff(anime_id,name,role,role_type,source) VALUES(?,'Manual','Director','','manual')", (identity,))
+                db.execute("INSERT INTO anime_cast(anime_id,character_name,person_name,source) VALUES(?,'Old','Old','bangumi-archive')", (identity,))
+                db.execute("INSERT INTO anime_title(anime_id,language,title,title_type,source) VALUES(?,'en','Removed alias','alias','bangumi-archive')", (identity,))
+            archive_update.merge_metadata(target, incoming, catalog)
+            with contextlib.closing(sqlite3.connect(target)) as db:
+                self.assertEqual(2, db.execute("SELECT COUNT(*) FROM anime_staff WHERE anime_id=? AND name='Duplicate'", (identity,)).fetchone()[0])
+                self.assertEqual(1, db.execute("SELECT COUNT(*) FROM anime_staff WHERE anime_id=? AND source='manual'", (identity,)).fetchone()[0])
+                self.assertEqual([], db.execute('SELECT * FROM anime_cast WHERE anime_id=?', (identity,)).fetchall())
+                self.assertEqual([], db.execute("SELECT title FROM anime_title WHERE anime_id=? AND title='Removed alias'", (identity,)).fetchall())
+            with contextlib.closing(sqlite3.connect(incoming)) as db, db:
+                db.execute("DELETE FROM anime_staff WHERE rowid=(SELECT rowid FROM anime_staff WHERE anime_id=? LIMIT 1)", (identity,))
+                db.execute("INSERT INTO anime_cast(anime_id,character_name,person_name,source) VALUES(?,'New','New','bangumi-archive')", (identity,))
+            archive_update.merge_metadata(target, incoming, catalog)
+            with contextlib.closing(sqlite3.connect(target)) as db:
+                self.assertEqual(1, db.execute("SELECT COUNT(*) FROM anime_staff WHERE anime_id=? AND name='Duplicate'", (identity,)).fetchone()[0])
+                self.assertEqual([('New',)], db.execute('SELECT character_name FROM anime_cast WHERE anime_id=?', (identity,)).fetchall())
+
+    def test_current_derived_themes_are_reused_and_empty_new_result_removes_old_themes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target,incoming=Path(folder)/'target.sqlite3',Path(folder)/'incoming.sqlite3'
+            shutil.copy2(SAMPLE,target);shutil.copy2(SAMPLE,incoming)
+            catalog.ensure_catalog_features(target);catalog.ensure_catalog_features(incoming)
+            with contextlib.closing(sqlite3.connect(target)) as db,db:
+                identity=db.execute('SELECT id FROM anime_work LIMIT 1').fetchone()[0]
+                db.execute("INSERT OR IGNORE INTO anime_theme VALUES(?,'comedy')",(identity,))
+            with contextlib.closing(sqlite3.connect(incoming)) as db,db:
+                db.execute("INSERT OR REPLACE INTO metadata VALUES('theme_rule_version',?)",(catalog.THEME_RULE_VERSION,))
+                db.execute('DELETE FROM anime_theme WHERE anime_id=?',(identity,))
+                db.execute('DELETE FROM anime_theme_evidence WHERE anime_id=?',(identity,))
+                db.execute('DELETE FROM anime_tag WHERE anime_id=?',(identity,))
+                db.execute("INSERT INTO anime_tag VALUES(?,'new nonsemantic tag',1,1)",(identity,))
+            with mock.patch.object(catalog,'rebuild_theme_clusters',side_effect=AssertionError('recomputed verified derived data')):
+                archive_update.merge_metadata(target,incoming,catalog)
+            with contextlib.closing(sqlite3.connect(target)) as db:
+                self.assertEqual([],db.execute('SELECT theme_code FROM anime_theme WHERE anime_id=?',(identity,)).fetchall())
+                self.assertEqual([],db.execute('SELECT theme_code FROM anime_theme_evidence WHERE anime_id=?',(identity,)).fetchall())
+                self.assertEqual([('new nonsemantic tag',)],db.execute('SELECT tag FROM anime_tag WHERE anime_id=?',(identity,)).fetchall())
+
     def test_same_and_older_archives_are_skipped_before_download_or_rebuild(self):
         for name, digest, created in (
                 ('dump-2026-09-29.210337Z.zip', 'sha256:older', '2026-09-29T21:03:37Z'),

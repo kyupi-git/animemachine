@@ -54,9 +54,9 @@ archive="$dist/AnimeMachine-$version-release-$platform-$arch.tar.gz"
 tar -C "$stage" -czf "$archive" "AnimeMachine-$version"
 "$python_cmd" "$root/scripts/check_public_tree.py" "$archive"
 if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "$archive" > "$archive.sha256"
+  (cd "$dist" && sha256sum "$(basename "$archive")") > "$archive.sha256"
 else
-  shasum -a 256 "$archive" > "$archive.sha256"
+  (cd "$dist" && shasum -a 256 "$(basename "$archive")") > "$archive.sha256"
 fi
 "$python_cmd" "$root/scripts/offline_update_bundle.py" "$archive" "$dist/AnimeMachine-$version-$platform-$arch.anm-update.zip" --version "$version" --kind portable
 printf 'Release: %s\n' "$archive"
