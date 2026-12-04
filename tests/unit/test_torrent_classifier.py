@@ -35,6 +35,16 @@ class TorrentClassifierTests(unittest.TestCase):
             "[Unknown] VCB-Studio Story [WEB-DL].torrent", "[Unknown] VCB-Studio Story"
         ))
 
+    def test_group_regions_preserve_hyphens_and_accept_long_separator_whitespace(self) -> None:
+        gap = "\u3000" * 20_000
+        regions = index_torrents._group_regions(
+            f"[ANi\u3000＆\u3000LoliHouse] Title [WEB-DL] -{gap}VCB-Studio",
+            f"Kirara Fantasia{gap}：Title",
+            f"Unlabelled{gap}Title",
+        )
+        self.assertTrue({"ani", "lolihouse", "vcb-studio", "kirara fantasia"} <= set(regions))
+        self.assertNotIn("studio", regions)
+
     def test_serial_dash_episode_and_range_are_incremental_units(self) -> None:
         one = index_torrents.classify(
             "[ANi] 作品 - 13 [1080P][Baha][WEB-DL][CHT].torrent",

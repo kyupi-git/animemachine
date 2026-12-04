@@ -99,11 +99,26 @@ def browse(config: dict[str,Any],path: str='',*,offset: int=0) -> dict[str,Any]:
     root=_check_root(config)
     if type(offset) is not int or offset<0 or not isinstance(path,str):
         raise ValueError('migration_invalid_mapping')
-    folder=Path(path) if path else root
-    if folder!=root:
-        _guard(folder,root,config,existing=True)
-    if not folder.is_dir():
-        raise ValueError('migration_directory_required')
+    folder=root
+    if path:
+        try:
+            parts=Path(path).relative_to(root).parts
+        except ValueError as exc:
+            raise ValueError('migration_path_outside_library') from exc
+        if '..' in parts:
+            raise ValueError('migration_path_outside_library')
+        # Use the requested components as selectors among entries of the
+        # authorized parent. Only paths returned by the filesystem are opened.
+        for part in parts:
+            require_awake(root,config)
+            with os.scandir(folder) as entries:
+                component=os.path.normcase(part)
+                child=next((entry for entry in entries if os.path.normcase(entry.name)==component),None)
+                if child is None or child.name.startswith('.anm-migration-'):
+                    raise ValueError('migration_directory_required')
+                folder=_guard(Path(child.path),root,config,existing=True)
+                if not child.is_dir(follow_symlinks=False):
+                    raise ValueError('migration_directory_required')
     items: list[dict[str,Any]]=[]
     # scandir only reads one directory. Large libraries are browsed in bounded
     # pages, not recursively scanned when the dialog opens.

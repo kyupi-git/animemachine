@@ -549,6 +549,12 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(str(self.root),migration.browse(self.config,str(self.root/'Old'))['parent'])
         with self.assertRaisesRegex(ValueError,'outside_library'):
             migration.browse(self.config,str(self.base))
+        with mock.patch.object(migration.os,'scandir',wraps=os.scandir) as scan:
+            with self.assertRaisesRegex(ValueError,'outside_library'):
+                migration.browse(self.config,str(self.root/'Old'/'..'/'..'))
+        scan.assert_not_called()
+        with self.assertRaisesRegex(ValueError,'directory_required'):
+            migration.browse(self.config,str(self.root/'Old'/'Episode 01.mkv'))
 
     def test_background_scan_defers_without_touching_the_migrating_library(self):
         state=self.base/'shared-state'

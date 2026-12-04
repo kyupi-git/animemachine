@@ -17,10 +17,17 @@ class LibraryIoReservationTests(unittest.TestCase):
             operational = base / 'runtime.sqlite3'
             config = {'deployment': {'libraryUncRoot': str(root)}}
             store = migration.Store(base / 'library-migration.sqlite3')
+            original_stat = Path.stat
+
+            def stat_outside_library(path, *args, **kwargs):
+                if path.is_relative_to(root):
+                    raise AssertionError('media accessed while root busy')
+                return original_stat(path, *args, **kwargs)
+
             with store._lease(root), mock.patch.object(placeholders, '_create') as create, \
                     mock.patch.object(mapper, '_auto_map') as auto, \
                     mock.patch.object(mapper, '_reconcile_existing_paths') as reconcile, \
-                    mock.patch.object(Path, 'stat', side_effect=AssertionError('media accessed while root busy')):
+                    mock.patch.object(Path, 'stat', stat_outside_library):
                 with self.assertRaisesRegex(ValueError, 'migration_busy'):
                     placeholders.create(catalog, operational, config)
                 self.assertEqual(1, mapper.auto_map(catalog, operational, config)['deferred'])

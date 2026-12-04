@@ -26,7 +26,8 @@ GROUP_RULES = [
 ]
 MEDIA_EXTENSIONS = {".mkv", ".mp4", ".m2ts", ".ts", ".avi", ".mov", ".webm", ".flv", ".wmv"}
 GROUP_REGION = re.compile(r"[\[【〖〔]([^\]】〗〕]{1,240})[\]】〗〕]")
-GROUP_SPLIT = re.compile(r"\s*(?:&|＆|\+|＋|×|\||/|／)\s*")
+GROUP_SPLIT = re.compile(r"[&＆+＋×|/／]")
+GROUP_PREFIX_SEPARATOR = re.compile(r"[-:：|｜]")
 GROUP_SEPARATOR = re.compile(r"[ ._-]+")
 CLASSIFIER_VERSION = "2026-08-31.metainfo-v2-strict-v5"
 MAX_TORRENT_BYTES = 16 * 1024 * 1024
@@ -368,15 +369,21 @@ def _group_regions(*values: str) -> list[str]:
             raw = raw.strip()
             if raw:
                 regions.append(raw)
-                regions.extend(part for part in GROUP_SPLIT.split(raw) if part)
+                regions.extend(part for part in map(str.strip, GROUP_SPLIT.split(raw)) if part)
         stripped = value.strip()
         if stripped:
-            prefix = re.split(r"\s*(?:[-:：|｜])\s*", stripped, maxsplit=1)[0].strip()
+            prefix = GROUP_PREFIX_SEPARATOR.split(stripped, maxsplit=1)[0].rstrip()
             if 0 < len(prefix) <= 80:
                 regions.append(prefix)
-            suffix = re.search(r"-\s*([^\[\]【】]{1,80})\s*$", stripped)
+            # A suffix group has at most 80 characters after separator
+            # whitespace, and may itself contain hyphens.
+            after_brackets = max(stripped.rfind(char) for char in "[]【】") + 1
+            tail_start = max(after_brackets, len(stripped) - 80)
+            tail = stripped[tail_start:]
+            before = stripped[after_brackets:tail_start].rstrip()
+            suffix = tail.lstrip() if before.endswith("-") else tail.partition("-")[2].strip()
             if suffix:
-                regions.append(suffix.group(1).strip())
+                regions.append(suffix)
     return list(dict.fromkeys(region.casefold() for region in regions))
 
 
